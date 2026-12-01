@@ -7,8 +7,8 @@ import type {
 } from '@shres-code/shres-code-client-ui-slots'
 import type {
   CommandNode, CompactionSummaryNode, ConversationSnapshot, ConversationTurnDataMap,
-  ObservableSnapshot, PendingInteraction, PendingWait, SessionId, ToolCallBlock,
-  TurnLocation, WorkspaceId,
+  ObservableSnapshot, PendingInteraction, PendingWait, SessionId, StepTurnLocation,
+  ToolCallBlock, WorkspaceId,
 } from '@shres-code/shres-code-client-runtime/client'
 import type { MarkdownFileMentions } from '@shres-code/shres-code-client-ui-primitives'
 import type { FileRead, MessageId } from '@shres-code/shres-code-client-connection/client'
@@ -356,8 +356,11 @@ declare module '@shres-code/cordis' {
  * and open files through the same opener the tool rows use.
  */
 export interface TurnTailOwnerProps {
-  /** Engine-owned closing Turn boundary. */
-  turn: TurnLocation
+  /**
+   * Engine-owned closing Turn facts. Step membership is not part of this
+   * currency: a tail Node may be located at a Step, whose Turn omits it.
+   */
+  turn: StepTurnLocation
   /** The closing assistant's seq — the anchor the tail renders under. */
   seq: number
   /**

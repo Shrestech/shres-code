@@ -2,7 +2,7 @@ import type { SessionEvent } from '@shres-code/shres-code-session/types'
 import type {
   ConversationEventInput, ConversationLocation, ConversationLocationData,
   ConversationLocationDataStore, ConversationStepDataMap, ConversationTimelineSnapshot,
-  ConversationTurnDataMap, StepLocation, TurnLocation,
+  ConversationTurnDataMap, StepLocation, StepTurnLocation, TurnLocation,
 } from '../contract/conversation.ts'
 
 interface OwnedLocationData {
@@ -144,7 +144,7 @@ function sameTurn(left: TurnLocation | undefined, right: TurnLocation): boolean 
     && left.data === right.data && sameReferences(left.steps, right.steps)
 }
 
-function sameTurnLifecycle(left: TurnLocation, right: TurnLocation): boolean {
+function sameTurnLifecycle(left: StepTurnLocation, right: StepTurnLocation): boolean {
   return left.start === right.start && left.end === right.end && left.status === right.status
 }
 

@@ -77,15 +77,24 @@ export interface StepLocation {
   readonly data: ConversationLocationDataStore<ConversationStepDataMap>
 }
 
-/** Immutable resolved boundary for one Agent turn. */
-export interface TurnLocation {
+/**
+ * Turn facts one of its Steps can observe.
+ *
+ * Step membership is deliberately absent: it belongs to the Turn cell, and a
+ * Step cell does not republish when a sibling Step appears or closes.
+ */
+export interface StepTurnLocation {
   readonly turn: number
   readonly start: SessionEvent<'turn/start'> | undefined
   readonly end: SessionEvent<'turn/end'> | undefined
   readonly status: 'open' | 'closed' | 'unknown'
-  readonly steps: readonly StepLocation[]
   /** Stable reader for Turn-scoped business values. */
   readonly data: ConversationLocationDataStore<ConversationTurnDataMap>
+}
+
+/** Immutable resolved boundary for one Agent turn, including its Step membership. */
+export interface TurnLocation extends StepTurnLocation {
+  readonly steps: readonly StepLocation[]
 }
 
 /**
@@ -100,7 +109,7 @@ export interface TurnLocation {
 export type ConversationLocation =
   | { readonly kind: 'session' }
   | { readonly kind: 'turn'; readonly turn: TurnLocation }
-  | { readonly kind: 'step'; readonly turn: TurnLocation; readonly step: StepLocation }
+  | { readonly kind: 'step'; readonly turn: StepTurnLocation; readonly step: StepLocation }
   | { readonly kind: 'unresolved' }
 
 /**
@@ -153,7 +162,14 @@ export interface ConversationNodeContext<State = unknown> {
   readonly current: ReadonlyMap<string, ConversationViewNode | null>
 }
 
-/** Read-only predecessor returned to a Definition's start function. */
+/**
+ * Read-only predecessor returned to a Definition's start function.
+ *
+ * `matches` is the predecessor's currently retained evidence: a Context that
+ * declared `settles` released the Matches its checkpoint State already contains,
+ * so the list starts at the retained Matches rather than at every Event the
+ * predecessor consumed.
+ */
 export interface ConversationPreviousContext<State = unknown> {
   readonly key: string
   readonly kind: string
@@ -226,9 +242,10 @@ export interface ConversationNodeDefinition<State = unknown> {
    * checkpoint and releases every Match between the start and this Match, so a
    * settled business stops retaining per-Match evidence for the rest of the
    * Session. Replay resumes from that checkpoint instead of folding the released
-   * Matches again, which is why the Definition must declare
-   * `locationUpdates: 'project'` and must not query a predecessor in its start:
-   * checkpointed State may depend on neither Location facts nor earlier Contexts.
+   * Matches again, which is why checkpointed State may depend on neither Location
+   * facts nor earlier Contexts: registration rejects this hook without
+   * `locationUpdates: 'project'`, and the engine rejects a settle whose start
+   * queried a predecessor.
    * @param match - Match just folded into State.
    * @returns whether earlier Matches are redundant; omission retains all evidence.
    */

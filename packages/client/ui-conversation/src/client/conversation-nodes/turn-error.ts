@@ -3,7 +3,7 @@ import type {
   ConversationMatch, ConversationNodeContext, ConversationNodeDefinition, TurnErrorNode,
 } from '@shres-code/shres-code-client-runtime/client'
 import { displayFailureMessage } from '@shres-code/shres-code-client-runtime/client'
-import { chatNode } from './common.ts'
+import { chatNode, turnLocation } from './common.ts'
 
 declare module '@shres-code/shres-code-client-ui-conversation/client' {
   interface ChatNodeDataMap {
@@ -23,9 +23,7 @@ interface TurnErrorState {
 }
 
 function lastStep(context: ConversationNodeContext<TurnErrorState>): number {
-  const location = context.start?.location ?? context.matches[0]?.location
-  if (location?.kind !== 'turn' && location?.kind !== 'step') return 0
-  return location.turn.steps.at(-1)?.step ?? 0
+  return turnLocation(context)?.steps.at(-1)?.step ?? 0
 }
 
 function failureFrom(match: ConversationMatch): TurnErrorState['failure'] | undefined {

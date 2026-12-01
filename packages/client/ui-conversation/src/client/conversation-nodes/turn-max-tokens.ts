@@ -2,7 +2,7 @@ import type { Context } from '@shres-code/cordis'
 import type {
   ConversationMatch, ConversationNodeContext, ConversationNodeDefinition, TurnMaxTokensNode,
 } from '@shres-code/shres-code-client-runtime/client'
-import { CHAT_SYNTHETIC_SEQ_OFFSETS, chatNode } from './common.ts'
+import { CHAT_SYNTHETIC_SEQ_OFFSETS, chatNode, turnLocation } from './common.ts'
 
 declare module '@shres-code/shres-code-client-ui-conversation/client' {
   interface ChatNodeDataMap {
@@ -18,9 +18,7 @@ interface TurnMaxTokensState {
 }
 
 function lastStep(context: ConversationNodeContext<TurnMaxTokensState>): number {
-  const location = context.start?.location ?? context.matches[0]?.location
-  if (location?.kind !== 'turn' && location?.kind !== 'step') return 0
-  return location.turn.steps.at(-1)?.step ?? 0
+  return turnLocation(context)?.steps.at(-1)?.step ?? 0
 }
 
 /**

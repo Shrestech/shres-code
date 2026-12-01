@@ -1,5 +1,5 @@
 import type {
-  ConversationLocation, ConversationNodeContext,
+  ConversationLocation, ConversationNodeContext, TurnLocation,
 } from '@shres-code/shres-code-client-runtime/client'
 import type {
   ChatNode, ChatNodeDataMap, ChatNodeKind,
@@ -25,6 +25,26 @@ export const CHAT_SYNTHETIC_SEQ_OFFSETS = {
  */
 export function contextLocation(context: ConversationNodeContext): ConversationLocation {
   return context.start?.location ?? context.matches[0]?.location ?? { kind: 'unresolved' }
+}
+
+/**
+ * Turn facts, including Step membership, of the Context's own Turn.
+ *
+ * Membership is authoritative only on a Turn-located Match; a Step cell reports
+ * its Turn's lifecycle but never its Step list. The lookup therefore reads a
+ * Turn-anchored Definition's start Match and otherwise the first Turn-located
+ * Match the loaded window still holds, which keeps a mid-Turn window reading the
+ * same facts as a window that also loaded the Turn start.
+ * @param context - assembled business Context.
+ * @returns the Turn's resolved Location, when the loaded window holds one.
+ */
+export function turnLocation(context: ConversationNodeContext): TurnLocation | undefined {
+  const start = context.start
+  if (start !== undefined && start.location.kind === 'turn') return start.location.turn
+  for (const match of context.matches) {
+    if (match.location.kind === 'turn') return match.location.turn
+  }
+  return undefined
 }
 
 /**

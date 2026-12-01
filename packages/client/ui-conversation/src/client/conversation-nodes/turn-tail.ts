@@ -1,6 +1,6 @@
 import type { Context } from '@shres-code/cordis'
 import type {
-  ConversationMatch, ConversationNodeContext, ConversationNodeDefinition, TurnLocation,
+  ConversationMatch, ConversationNodeContext, ConversationNodeDefinition,
 } from '@shres-code/shres-code-client-runtime/client'
 import { isAppendSurfaceEvent } from '@shres-code/shres-code-client-runtime/client'
 import type {} from '@shres-code/shres-code-llm-retry/types'
@@ -8,7 +8,7 @@ import type {
   AssistantChatData, FinalAssistantChatData, TurnTailChatData,
 } from '../contract/chat-nodes.ts'
 import { deriveTurnMetrics } from '../chat/turn-metrics.ts'
-import { CHAT_SYNTHETIC_SEQ_OFFSETS, chatNode } from './common.ts'
+import { CHAT_SYNTHETIC_SEQ_OFFSETS, chatNode, turnLocation } from './common.ts'
 
 declare module '@shres-code/shres-code-client-ui-conversation/client' {
   interface ChatNodeDataMap {
@@ -73,11 +73,6 @@ function closingAnchor(context: ConversationNodeContext<TurnTailState>): number 
   return anchor
 }
 
-function turnLocation(context: ConversationNodeContext<TurnTailState>): TurnLocation | undefined {
-  const location = context.start?.location ?? context.matches[0]?.location
-  return location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
-}
-
 function hasText(data: AssistantChatData): data is FinalAssistantChatData {
   return data.finalNode !== undefined && hasTextBlocks(data.blocks)
 }
@@ -87,6 +82,22 @@ function turnEnd(context: ConversationNodeContext<TurnTailState>): ConversationM
   return context.state === undefined
     ? context.matches.find(match => match.event.type === 'turn/end')
     : context.state.end
+}
+
+/**
+ * Latest transcript-bearing event of the Turn. A Context created by an update
+ * before its `turn/start` was loaded has no State, so it reads the same fact
+ * from the Matches still loaded, keeping the published value independent of how
+ * much of the Turn the window holds.
+ */
+function latestTranscript(context: ConversationNodeContext<TurnTailState>): number | undefined {
+  if (context.state !== undefined) return context.state.transcript
+  let latest: number | undefined
+  for (const match of context.matches) {
+    const seq = transcriptSeq(match.event)
+    if (seq !== undefined && (latest === undefined || seq > latest)) latest = seq
+  }
+  return latest
 }
 
 function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChatData | null {
@@ -102,7 +113,7 @@ function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChat
     .sort((left, right) => left.finalNode.seq - right.finalNode.seq)
   const closing = finalized.findLast(hasText) ?? null
   let latestTranscriptSeq = finalized.at(-1)?.finalNode.seq
-  const tracked = context.state?.transcript
+  const tracked = latestTranscript(context)
   if (tracked !== undefined && (latestTranscriptSeq === undefined || tracked > latestTranscriptSeq)) {
     latestTranscriptSeq = tracked
   }
