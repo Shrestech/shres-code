@@ -40,7 +40,7 @@ import {
 import { provideCmdline } from '@shres-code/shres-code-cmdline'
 import { SHRES_LAUNCH_ENVIRONMENT_KEY } from '@shres-code/shres-code-launch-environment'
 import { injectBootManifest } from '@shres-code/shres-code-client-modules'
-import { scrubDesktopHostNodeMode } from './process-env.ts'
+import { scrubNodeLaunchVariables } from '@shres-code/shres-code-native-command'
 import { serverRequestLine, toFetchHandler } from '@shres-code/shres-code-host-apiproxy'
 import type { ApiProxy } from '@shres-code/shres-code-host-apiproxy/api'
 import { RpcId } from '@shres-code/shres-code-host-apiproxy/api'
@@ -629,7 +629,7 @@ export async function runDesktopHost(
 async function main(): Promise<void> {
   // Node consumed both variables before this module loaded; removing them now
   // keeps them out of every child this host spawns.
-  scrubDesktopHostNodeMode()
+  scrubNodeLaunchVariables()
   const runtimeDir = process.argv[2]
   const projectDir = process.argv[3]
   if (runtimeDir === undefined || projectDir === undefined || process.send === undefined) {

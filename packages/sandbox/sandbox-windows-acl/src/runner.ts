@@ -34,7 +34,10 @@
  * flows the runner rewrites TMP/TEMP in its OWN environment to the private
  * directory before spawning; the child inherits that block (`lpEnvironment`
  * NULL; an explicit block through koffi trips ERROR_INVALID_PARAMETER in
- * CreateProcessAsUserW, verified empirically). Read-only leaves the ambient
+ * CreateProcessAsUserW, verified empirically). For the same reason the runner
+ * clears `ELECTRON_RUN_AS_NODE` and `NODE_COMPILE_CACHE` first: they describe
+ * this runner, and the confined command must not inherit Node mode or a
+ * compile-cache directory. Read-only leaves the ambient
  * temp entries untouched (writes there are denied anyway).
  *
  * Failure contract: every runner-side failure (bad args, missing
@@ -46,6 +49,8 @@
 
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+
+import { scrubNodeLaunchVariables } from '@shres-code/shres-code-native-command'
 
 import { win32 } from './ffi.ts'
 import { AclSandbox, assertTempRootOutsideWorkspace } from './index.ts'
@@ -177,6 +182,12 @@ async function main(): Promise<number> {
         fail(`SetEnvironmentVariableW TEMP failed (Win32 ${api.getLastError()})`)
       }
     }
+
+    // This runner is launched with ELECTRON_RUN_AS_NODE (and possibly a
+    // compile-cache directory). The confined command is not a Node child of
+    // this harness and inherits this environment block, so both are cleared
+    // first — the same rule the desktop host applies to its own children.
+    scrubNodeLaunchVariables()
 
     const child = sandbox.spawn({
       command: parsed.command,

@@ -511,6 +511,9 @@ importers:
       '@shres-code/shres-code-launch-environment':
         specifier: workspace:^
         version: link:../../packages/util/launch-environment
+      '@shres-code/shres-code-native-command':
+        specifier: workspace:^
+        version: link:../../packages/util/native-command
       '@shres-code/shres-code-web-frontend':
         specifier: workspace:^
         version: link:../web
@@ -8063,6 +8066,9 @@ importers:
 
   packages/sandbox/sandbox-windows-acl:
     dependencies:
+      '@shres-code/shres-code-native-command':
+        specifier: workspace:^
+        version: link:../../util/native-command
       koffi:
         specifier: ^3.1.2
         version: 3.1.2

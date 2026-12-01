@@ -34,6 +34,9 @@
     },
     {
       "path": "../../packages/util/launch-environment"
+    },
+    {
+      "path": "../../packages/util/native-command"
     }
   ]
 }

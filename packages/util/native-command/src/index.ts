@@ -68,7 +68,9 @@ export interface NodeScriptInvocationOptions {
  * application instead of running the script. The desktop host also removes that
  * variable from its own environment so children cannot inherit it, which makes
  * every launch of `process.execPath` inside the host responsible for setting
- * it. A child whose executable is anything else is left untouched.
+ * it. A child whose executable is anything else is left untouched, and an
+ * environment that already names `ELECTRON_RUN_AS_NODE` keeps the caller's
+ * value: this helper supplies the mode nobody stated.
  * @param options - executable to launch and the environment it would inherit.
  * @returns the executable and the environment to spawn it with.
  */
@@ -78,5 +80,23 @@ export function nodeScriptInvocation(options: NodeScriptInvocationOptions = {}):
   // Electron's runtime types are not in this package's TypeScript program.
   const electron = (process.versions as { electron?: string }).electron
   if (electron === undefined || command !== process.execPath) return { command, env }
+  // A caller that names the variable has decided what the child should be;
+  // this helper only supplies the mode nobody stated.
+  if (env.ELECTRON_RUN_AS_NODE !== undefined) return { command, env }
   return { command, env: { ...env, ELECTRON_RUN_AS_NODE: '1' } }
+}
+
+/**
+ * Remove the Node launch variables from a process environment. Node reads both
+ * before the entry module runs, so a process that removes them after startup
+ * keeps its compile cache and keeps running as Node; only the children it
+ * inherits into afterwards are clean. The desktop host removes them so an
+ * Electron application launched from the agent's shell opens its own window,
+ * and the Windows ACL sandbox runner removes them because the confined command
+ * inherits that runner's environment block.
+ * @param environment - environment to mutate; defaults to this process's own.
+ */
+export function scrubNodeLaunchVariables(environment: NodeJS.ProcessEnv = process.env): void {
+  delete environment.ELECTRON_RUN_AS_NODE
+  delete environment.NODE_COMPILE_CACHE
 }
