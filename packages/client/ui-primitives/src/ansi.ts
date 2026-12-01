@@ -430,12 +430,15 @@ function resolveStyle(chunk: AnsiChunk): CSSProperties | undefined {
  * pass over the joined text so a run left open at a line end colors the lines
  * after it.
  * @param lines - sanitized display lines, in order.
+ * @param entry - SGR state in force before the first line, so a window that
+ *   starts mid-output keeps the run the output had opened.
  * @returns one entry per line (always at least one, possibly empty).
  */
-function parseLines(lines: readonly string[]): AnsiLine[] {
+function parseLines(lines: readonly string[], entry: SgrState): AnsiLine[] {
   let current: AnsiSpan[] = []
   const parsed: AnsiSpan[][] = [current]
-  for (const chunk of Anser.ansiToJson(lines.join('\n'), { json: true, remove_empty: true })) {
+  const text = openSgr(entry) + lines.join('\n')
+  for (const chunk of Anser.ansiToJson(text, { json: true, remove_empty: true })) {
     const style = resolveStyle(chunk)
     for (const [index, part] of chunk.content.split('\n').entries()) {
       if (index > 0) {
@@ -468,27 +471,66 @@ export interface AnsiOutput {
   tail: AnsiLine[]
 }
 
-/**
- * Any escape sequence this model recognizes, or else one non-whitespace
- * character (captured). Matching both together lets {@link drawsNothing} stop at
- * the first character that draws something instead of walking a whole log of
- * escape sequences.
- */
-const DRAWABLE_SCAN = new RegExp(
-  `${OSC_SEQUENCE.source}|${NON_CSI_ESCAPE.source}|\\u001b\\[[\\u0030-\\u003f]*[\\u0020-\\u002f]*[\\u0040-\\u007e]|(\\S)`,
-  'g',
-)
+/** Any CSI sequence: parameters, intermediate bytes, and a final byte. */
+const CSI_SEQUENCE = /\u001b\[[\u0030-\u003f]*[\u0020-\u002f]*[\u0040-\u007e]/g
 
 /**
- * Whether raw output draws nothing: only escape sequences and whitespace.
- * @param text - raw output text, one display line or the whole output.
- * @returns true when no character in it is visible.
+ * The characters one raw display line paints, free of every escape this model
+ * handles. Cursor movements replay first, so `abc\r   ` comes out as the three
+ * blanks a terminal shows rather than as the text it overwrote.
+ * @param line - one raw display line.
+ * @returns the line's drawn characters, whitespace included.
  */
-function drawsNothing(text: string): boolean {
-  for (const match of text.matchAll(DRAWABLE_SCAN)) {
-    if (match[1] !== undefined) return false
+function paintedChars(line: string): string {
+  return sanitize(line).replace(CSI_SEQUENCE, '')
+}
+
+/** A full SGR reset (`\u001b[m` or `\u001b[0m`), which returns every attribute to the default. */
+const FULL_RESET = /\u001b\[(?:0|)m/
+
+/**
+ * Lines the SGR carry folds back from the tail window: more than a screenful,
+ * and a fixed ceiling so a capped view never walks a whole log to color its last
+ * rows. A run opened above this horizon does not tint the tail.
+ */
+const CARRY_HORIZON_LINES = 4_000
+
+/**
+ * Index of the last full reset within the carry horizon before `end`, or the
+ * horizon itself when there is none.
+ * @param lines - raw display lines, in output order.
+ * @param end - index of the line whose entry state is wanted.
+ * @returns the line the SGR fold starts from.
+ */
+function resetIndexBefore(lines: readonly string[], end: number): number {
+  const horizon = Math.max(0, end - CARRY_HORIZON_LINES)
+  const scanned = lines.slice(horizon, end).reverse()
+  for (const [offset, line] of scanned.entries()) {
+    if (FULL_RESET.test(line)) return end - 1 - offset
   }
-  return true
+  return horizon
+}
+
+/**
+ * SGR state in force when one display line begins, so a run opened above a
+ * skipped window still colors the lines it covers. Raw lines need no replay
+ * here: a replayed line ends in the state its own sequences fold to, and an
+ * escape sequence never spans a line break.
+ *
+ * The fold starts at the window's last full reset, which line-oriented tools
+ * emit on every row, so a capped view costs one backward scan over cheap
+ * per-line tests instead of a sequence walk over the whole output.
+ * @param lines - raw display lines, in output order.
+ * @param end - index of the line whose entry state is wanted.
+ * @returns the state in force before that line.
+ */
+function sgrBefore(lines: readonly string[], end: number): SgrState {
+  let sgr = SGR_NONE
+  for (const line of lines.slice(resetIndexBefore(lines, end), end)) {
+    if (!line.includes('\u001b[')) continue
+    for (const match of line.matchAll(SGR_SEQUENCE)) sgr = foldSgr(sgr, String(match[1]))
+  }
+  return sgr
 }
 
 /**
@@ -506,11 +548,10 @@ function sanitizeLines(lines: readonly string[]): string[] {
  * the sanitizer and anser: a height-capped block leaves the hidden middle
  * unparsed, and a surface that shows every line parses all of them.
  *
- * Two consequences follow from that bound. A line break inside an escape
- * sequence is not folded away, since the split has already happened. And SGR
- * state does not cross a skipped window, so a color run left open above the
- * hidden middle does not tint the tail slice; expanding the surface parses the
- * whole output and restores it.
+ * One consequence follows from that bound: a line break inside an escape
+ * sequence is not folded away, since the split has already happened. Coloring is
+ * not affected — the tail window is seeded with the SGR state the skipped lines
+ * fold to, so a run opened above the hidden middle still tints it.
  * @param text - raw output text, which may contain ANSI escape sequences.
  * @param window - names the head and tail line counts once the display line
  *   count (terminator already dropped) is known.
@@ -522,17 +563,20 @@ export function parseAnsiOutput(text: string, window: (total: number) => AnsiWin
   // blank line to draw or to count against a height cap. The check runs on what
   // the last line DRAWS rather than on the raw characters, because a reset after
   // the final newline (`line\n\u001b[0m`) leaves the string not ending in one
-  // while still producing a last line with nothing visible in it. A genuinely
-  // blank final line — the double newline — survives, since it has a real empty
-  // line before the terminator.
+  // while still drawing nothing. A final line holding only whitespace is text the
+  // command printed, so it survives, as does a genuinely blank line from the
+  // double newline.
   const last = all[all.length - 1]
-  const terminated = all.length > 1 && last !== undefined && drawsNothing(last)
+  const terminated = all.length > 1 && last !== undefined && paintedChars(last) === ''
   const lines = terminated ? all.slice(0, -1) : all
   const { head, tail } = window(lines.length)
+  const tailStart = lines.length - tail
   return {
     total: lines.length,
-    hasVisible: !drawsNothing(text),
-    head: parseLines(sanitizeLines(lines.slice(0, head))),
-    tail: tail === 0 ? [] : parseLines(sanitizeLines(lines.slice(lines.length - tail))),
+    hasVisible: lines.some(line => /[^\s]/.test(paintedChars(line))),
+    head: parseLines(sanitizeLines(lines.slice(0, head)), SGR_NONE),
+    tail: tail === 0
+      ? []
+      : parseLines(sanitizeLines(lines.slice(tailStart)), sgrBefore(lines, tailStart)),
   }
 }

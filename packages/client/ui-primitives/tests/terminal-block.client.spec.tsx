@@ -332,20 +332,45 @@ describe('TerminalBlock height cap', () => {
     expect(view.getByRole('button', { name: /Show remaining/ })).toBeTruthy()
   })
 
-  it('does not carry a color run from the hidden middle into the tail slice', () => {
-    // Only the drawn slices reach the ANSI pass, so an SGR run opened above the
-    // hidden middle does not tint the tail. Expanding parses the whole output
-    // from its first line and restores the carry.
+  it('carries a color run from the hidden middle into the tail slice', () => {
+    // Only the drawn slices reach the ANSI pass, but the tail window is seeded
+    // with the state the skipped middle folds to, so a run opened above the cap
+    // still colors the rows the reader sees.
     const output = [`${ESC}[31mfirst`, ...Array.from({ length: 8 }, (_v, i) => `body ${String(i + 1)}`), 'last'].join('\n')
     const view = render(<TerminalBlock command="ls" output={output} maxLines={4} />)
     const rows = [...view.container.querySelectorAll('[class^="_line_"]')]
     expect(rows.map(row => row.textContent)).toEqual(['first', 'body 1', 'body 8', 'last'])
     expect(rows[0]?.querySelectorAll('span[style]')).toHaveLength(1)
-    expect(rows.slice(-2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(0)
+    expect(rows.slice(-2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(2)
 
     fireEvent.click(view.getByRole('button', { name: 'Show remaining 6 lines' }))
     const expanded = [...view.container.querySelectorAll('[class^="_line_"]')]
     expect(expanded.slice(-2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(2)
+  })
+
+  it('drops that carry once the hidden middle resets the run', () => {
+    const middle = Array.from({ length: 6 }, (_v, i) => `mid ${String(i + 1)}`)
+    const output = [`${ESC}[31mfirst`, ...middle, `${ESC}[0mreset`, 'last one', 'last two'].join('\n')
+    const view = render(<TerminalBlock command="ls" output={output} maxLines={4} />)
+    const rows = [...view.container.querySelectorAll('[class^="_line_"]')]
+    expect(rows.map(row => row.textContent)).toEqual(['first', 'mid 1', 'last one', 'last two'])
+    // The drawn head is inside the run; the tail is past the reset the hidden
+    // middle carries.
+    expect(rows.slice(0, 2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(2)
+    expect(rows.slice(-2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(0)
+  })
+
+  it('treats a line a carriage return redrew away as drawing nothing', () => {
+    // The painted cells are the spaces that overwrote the text, so the output
+    // is empty even though its raw characters are not.
+    const view = render(<TerminalBlock command="true" output={'abc\r   \n'} exitCode={0} />)
+    expect(view.getByText('No output')).toBeTruthy()
+    expect(view.queryByText('Copy')).toBeNull()
+  })
+
+  it('keeps a final whitespace-only line the command printed', () => {
+    const view = render(<TerminalBlock command="ls" output={'a\n   '} />)
+    expect(outputLines(view.container)).toEqual(['a', '   '])
   })
 })
 
