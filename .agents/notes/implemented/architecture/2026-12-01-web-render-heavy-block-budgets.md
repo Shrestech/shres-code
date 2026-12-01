@@ -1,0 +1,39 @@
+# Agent Note: Render-cost budgets for heavy markdown blocks and tool bodies
+
+Status: implemented
+
+## Problem
+
+Four surfaces in the markdown and tool-body render paths have, without a bound, a cost proportional to their input rather than to what the reader sees.
+
+- **The settle commit.** Highlighting every fence of a reply inside the commit that produces it is one task: a 20,000-line fence costs about 2.8 s there and produces 7.7 MB of shiki markup.
+- **The streaming tail.** Block freezing cannot help an unclosed fence, because that fence runs to the end of the source and re-parses its whole body on every chunk: streaming a 2,000-line fence in 128-character chunks costs 3.6 s of cumulative commit time with a 21 ms worst frame.
+- **Capped blocks doing uncapped work.** A read card tokenizes its whole returned window to draw eight or sixteen rows — a full 2,000-line window costs 71 ms of tokenizing — and the chat row's expanded terminal body renders an entire command output the first time the row opens.
+- **Math at boot.** The KaTeX engine and its stylesheet are among the largest client assets, and every session downloaded both whether or not a message contained math.
+
+## Decision
+
+Each cost gets a bound where the work is done, not a cheaper version of the same unbounded work.
+
+- **Fence highlighting leaves the settle commit** ([CodeBlock.tsx](../../../../packages/client/ui-primitives/src/markdown/CodeBlock.tsx)): a fence renders its plain arm and schedules one `highlightToHtml` pass in a browser idle slice (`requestIdleCallback`, or a macrotask where the runtime has none), so a reply with fifty fences costs one short task per fence. Two facts keep that scheduling invisible: a fence keeps its finished markup on screen while a later pass runs (a lazy grammar loading elsewhere in the session re-renders every subscriber), and `highlight.ts` memoizes the last 32 finished passes, so a remount or a repeated fence renders its markup in the commit. Source above `HIGHLIGHT_MAX_CHARS` (40,000 characters) stays plain: shiki's output runs about twelve bytes of markup per source byte, and tokenize-plus-insert at that size is itself the long task the scheduling exists to avoid. The cap is a render-cost heuristic of this component, the same kind of fixed bound as the block height caps; `data-highlight-pending` marks a queued pass so tests and the stress harness wait for the steady state instead of guessing frames.
+- **KaTeX loads on first use** ([katex.tsx](../../../../packages/client/ui-primitives/src/markdown/katex.tsx)): `MathNode` renders a TeX node, a dynamic `import('katex')` (with `katex/dist/katex.min.css`) starts on the first math node, and the node re-renders through the same `renderTexToReact` path once the import lands — the lazy-grammar pattern `highlight.ts` uses for read-card languages. An import that fails leaves math readable as its TeX source, reports the failure once, and resets its latch so a later math node retries. The DOM after the upgrade is byte-identical to an eager render, which the pinned `tests/fixtures/markdown-dom` math fixtures hold.
+- **An open fence extends in place** ([incremental.ts](../../../../packages/client/ui-primitives/src/markdown/incremental.ts)): while the tail's last block is an unclosed fence, an appended chunk that cannot complete a closing fence line is appended to that block's value instead of triggering a re-parse. A fence body is literal text, so nothing inside it can reshape block boundaries; only a closing line can, and a small state machine over the body's current line (indent, marker run, trailing whitespace, all three line endings) judges that in time proportional to the appended characters. `fenceValue` trims one trailing line ending, matching the grammar. The extension declines where an append-only value cannot be equal to a parse — an opening fence indented one to three spaces (CommonMark strips that indent from body lines) — and the frame that brings the closing fence takes the ordinary path. The corpus in `tests/markdown-incremental.spec.tsx` streams every fence construct that decides this (info strings that start with the other marker, CRLF and CR line endings, indented openers, longer closers, fence-like body lines, nested list and blockquote fences, math blocks) in one-character, three-character, and per-line chunks and compares each prefix against a full parse.
+- **Capped blocks tokenize and draw only their rows** ([ReadBlock.tsx](../../../../packages/client/ui-primitives/src/ReadBlock.tsx), [terminal-card-model.ts](../../../../packages/client/ui-tool/src/client/tool/models/terminal-card-model.ts)): `ReadBlock` highlights the head and tail rows it draws and the whole window only once the reader expands it, so a windowed read costs its visible rows; the copy control still writes the whole window, because copying is a string join and not a render. The chat row's terminal body draws `CHAT_TERMINAL_BODY_MAX_LINES` (200) lines behind the card's own head-and-tail expand control, which keeps a log's rows out of the row's first commit; the details panel remains the one-call full-height surface.
+
+## Alternatives considered
+
+**Highlight small fences inside the commit and schedule only the large ones.** A short snippet then paints highlighted with no scheduling at all, but the measured reply with fifty fences is fifty *small* fences: the aggregate is one long commit, which is the cost worth removing. Deferring every fence makes the per-fence unit the scheduling unit.
+
+**Highlight every fence regardless of size, just in idle slices.** An idle callback still runs to completion, so a 20,000-line fence blocks a later frame for the same second it blocked the settle commit. The size cap removes that work instead of moving it.
+
+**Keep KaTeX in the boot chunk and accept the cost.** It is the single largest client dependency and most sessions never render math; the vendor chunk already isolates it from application code, so deferring the fetch needs only the import to be dynamic (the package must also leave `apps/web`'s vendor list, whose members join the chunk the entry imports statically).
+
+**Import KaTeX lazily but keep its stylesheet static.** Splits one on-demand feature across an eager asset and a lazy one: every session would still fetch the stylesheet, and the sheet would arrive before the markup it styles only by accident of ordering.
+
+## Consequences
+
+Measured with `apps/web/stress-tests/markdown-blocks.stress.ts` on the reference machine (jsdom, so absolute figures are higher than a browser's and only the ratios travel): the settle commit for a 20,000-line fence measures about 200 ms, and that fence renders plain because it is past the highlight cap; a reply with fifty fences commits in about 30 ms and highlights all fifty across idle slices; a 600-line fence commits in about 10 ms and shows its markup a tenth of a second later; streaming a 2,000-line fence in 128-character chunks costs about 85 ms of commit time in total, with a worst frame of about 2 ms.
+
+A transcript without math never downloads the engine or its stylesheet, and a message with math shows its TeX source for the frames before the import lands; an unreachable engine keeps showing TeX. Fence colors arrive a frame or two after the text, and a fence past the highlight cap is plain for its whole life. The pinned markdown DOM fixtures hold the settled markup, including KaTeX's element tree.
+
+Two costs stay open deliberately. `TerminalBlock` parses ANSI over its whole output before applying its cap (48 ms for 100,000 lines), because the cap's line arithmetic and the empty-output check both read the parsed lines; bounding that parse needs a raw-text line split ahead of the ANSI pass. And an expanded terminal or read card renders everything the reader asked for, which is a deliberate user-action cost rather than a default one.
