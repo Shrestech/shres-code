@@ -193,6 +193,8 @@ function openFence(slice: string, block: PositionedBlock): OpenFence | null {
   // of the parsed source is still open. Indented code has no fence line.
   if (node.type !== 'code' || node.position === undefined || node.position.end.offset !== slice.length) return null
   const start = node.position.start.offset
+  /* v8 ignore next 2 -- a grammar that reports an end offset reports the start
+     offset too; mdast keeps the two independently optional. */
   if (start === undefined) return null
   const lineEnd = slice.indexOf('\n', start)
   if (lineEnd === -1) return null

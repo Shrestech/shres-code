@@ -11,7 +11,7 @@ import { MathNode } from '../src/markdown/katex.tsx'
 afterEach(cleanup)
 
 describe('MathNode', () => {
-  it('renders the TeX source until the engine lands, then typesets in place', async () => {
+  it('renders the TeX source until the engine lands, then typesets in place', { timeout: 60_000 }, async () => {
     // Two nodes mount before the import resolves: the in-flight import is
     // requested once for both, and neither typesets early.
     const inline = render(<MathNode value="E = mc^2" displayMode={false} />)

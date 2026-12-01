@@ -18,7 +18,7 @@ const { MathNode } = await import('../src/markdown/katex.tsx')
 afterEach(cleanup)
 
 describe('MathNode with an unreachable engine', () => {
-  it('keeps the TeX source, reports the failure once, and retries on a later node', async () => {
+  it('keeps the TeX source, reports the failure once, and retries on a later node', { timeout: 60_000 }, async () => {
     const reported = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const first = render(<MathNode value="E = mc^2" displayMode={false} />)

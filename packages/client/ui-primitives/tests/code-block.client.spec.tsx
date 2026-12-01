@@ -59,13 +59,15 @@ describe('highlightToHtml', () => {
     expect(cachedHighlightToHtml('const bound = 0', 'ts')).toBeUndefined()
   })
 
-  it('lazily loads every read-card grammar: plain first, highlighted after load', async () => {
+  // Importing 22 grammar modules takes longer than the default test budget under
+  // coverage instrumentation, so this case owns its timeout instead of racing it.
+  it('lazily loads every read-card grammar: plain first, highlighted after load', { timeout: 60_000 }, async () => {
     // First touch returns the plain fallback (undefined) and starts the import.
     for (const alias of LAZY_ALIASES) expect(highlightToHtml('x', alias)).toBeUndefined()
     // Once every grammar has registered, the same call highlights.
     await vi.waitFor(() => {
       for (const alias of LAZY_ALIASES) expect(highlightToHtml('x', alias)).toContain('shiki')
-    }, { timeout: 5_000 })
+    }, { timeout: 45_000 })
   })
 })
 

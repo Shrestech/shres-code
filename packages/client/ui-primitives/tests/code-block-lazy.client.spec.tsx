@@ -12,7 +12,9 @@ import { awaitHighlighted } from './highlight-ready.ts'
 afterEach(cleanup)
 
 describe('CodeBlock with a lazily loaded grammar', () => {
-  it('starts plain and ends highlighted once the grammar registers', async () => {
+  // A grammar's dynamic import plus its registration can outlast the default
+  // test budget under coverage instrumentation.
+  it('starts plain and ends highlighted once the grammar registers', { timeout: 60_000 }, async () => {
     const view = render(<CodeBlock code={'def f(): pass'} lang="py" />)
     // The settling commit is plain: the highlight pass is queued, and the
     // grammar it needs has not been imported yet.
@@ -22,7 +24,7 @@ describe('CodeBlock with a lazily loaded grammar', () => {
     expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
   })
 
-  it('keeps a highlighted fence on screen while another language loads', async () => {
+  it('keeps a highlighted fence on screen while another language loads', { timeout: 60_000 }, async () => {
     // An eager grammar first: highlighted, and remembered by the highlighter.
     const view = render(<CodeBlock code={'const grammarFlash = 1'} lang="ts" />)
     await awaitHighlighted(view.container)
