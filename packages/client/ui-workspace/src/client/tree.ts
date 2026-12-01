@@ -130,6 +130,96 @@ function sessionTitle(session: SessionSummary): string {
   return session.blank ? 'New Session' : session.displayTitle
 }
 
+/** Fields that change which rows exist, where they sit, or whether a shortcut section shows them. */
+function sameStructureSummary(left: SessionSummary, right: SessionSummary): boolean {
+  return left.blank === right.blank
+    && left.running === right.running
+    && left.updatedAt === right.updatedAt
+    && left.parentId === right.parentId
+    && left.origin === right.origin
+    && left.pendingInteraction === right.pendingInteraction
+    && left.completed === right.completed
+    && left.cwd === right.cwd
+    && left.agentPreset === right.agentPreset
+    && (left.runningDescendantCount ?? 0) === (right.runningDescendantCount ?? 0)
+}
+
+/**
+ * Whether a list publication changes sidebar membership, order, or shortcut sections.
+ * Title and projection values do not.
+ * @param previous - the list the browser last rendered.
+ * @param next - the list the store just published.
+ * @returns true when the browser can keep its current group structure.
+ */
+export function sameBrowserStructure(previous: SessionListState, next: SessionListState): boolean {
+  if (previous === next) return true
+  if (previous.current !== next.current || previous.phase !== next.phase) return false
+  if (previous.ids.length !== next.ids.length) return false
+  for (const [index, id] of previous.ids.entries()) {
+    if (id !== next.ids[index]) return false
+    const left = previous.byId[id]
+    const right = next.byId[id]
+    if (left === right) continue
+    if (left === undefined || right === undefined || !sameStructureSummary(left, right)) return false
+  }
+  return true
+}
+
+/**
+ * Search adds titles to the structure comparison. A projection-only update still matches.
+ * @param previous - the list search last rendered.
+ * @param next - the list the store just published.
+ * @returns true when search rows would show the same sessions and titles.
+ */
+export function sameSearchList(previous: SessionListState, next: SessionListState): boolean {
+  if (!sameBrowserStructure(previous, next)) return false
+  for (const id of next.ids) {
+    const left = previous.byId[id]
+    const right = next.byId[id]
+    if (left === right) continue
+    /* v8 ignore next -- sameBrowserStructure already rejected a missing summary */
+    if (left === undefined || right === undefined) continue
+    if (left.displayTitle !== right.displayTitle || left.title !== right.title) return false
+  }
+  return true
+}
+
+const displayNodes = new Map<SessionId, SessionNode>()
+
+function sameDisplayNode(left: SessionNode, right: SessionNode): boolean {
+  return left.title === right.title
+    && left.blank === right.blank
+    && left.running === right.running
+    && left.runningSubagentCount === right.runningSubagentCount
+    && left.completed === right.completed
+    && left.updatedAt === right.updatedAt
+    && left.pendingInteraction === right.pendingInteraction
+}
+
+/**
+ * Identity-stable row display for one summary.
+ * A projection that does not change the row's visible fields returns the previous node.
+ * @param summary - the list row, or undefined when the id has left the list.
+ * @returns the display node, or undefined when the summary is absent.
+ */
+export function sessionDisplayNode(summary: SessionSummary | undefined): SessionNode | undefined {
+  if (summary === undefined) return undefined
+  const next: SessionNode = {
+    id: summary.id,
+    title: sessionTitle(summary),
+    blank: summary.blank,
+    running: summary.running,
+    runningSubagentCount: summary.runningDescendantCount ?? 0,
+    completed: summary.completed === true,
+    updatedAt: summary.updatedAt,
+    ...(summary.pendingInteraction === undefined ? {} : { pendingInteraction: summary.pendingInteraction }),
+  }
+  const previous = displayNodes.get(summary.id)
+  if (previous !== undefined && sameDisplayNode(previous, next)) return previous
+  displayNodes.set(summary.id, next)
+  return next
+}
+
 /** Build one group without projecting session lineage into presentation. */
 function buildGroup(
   key: string,

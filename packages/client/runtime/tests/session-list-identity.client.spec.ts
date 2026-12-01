@@ -170,7 +170,7 @@ describe('session list projection identity', () => {
       payload: { type: 'host/session-status', sessionId: sid('child'), running: false } as never,
     })
     await Promise.resolve()
-    expect(svc.list.getSnapshot().byId[sid('parent')]?.runningDescendantCount).toBeUndefined()
+    expect(svc.list.getSnapshot().byId[sid('parent')]?.runningDescendantCount).toBe(0)
     expect(svc.list.getSnapshot().byId[sid('parent')]).not.toBe(parent)
   })
 
@@ -205,7 +205,7 @@ describe('session list projection identity', () => {
       workspaceId, path: '/w/w', title: 'w', sessionIds: [sid('s0')],
       createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
     }
-    api.onWorkspaceList = () => Promise.resolve(ok({ items: [row] }))
+    api.onWorkspaceList = () => Promise.resolve(ok({ items: [row] }) as never)
     api.onList = () => Promise.resolve(ok({
       items: [{ sessionId: sid('s0'), updatedAt: 5, running: false, blank: false }],
     }) as never)

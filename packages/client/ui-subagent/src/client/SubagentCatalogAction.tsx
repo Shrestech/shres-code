@@ -19,6 +19,71 @@ import css from './SubagentCatalogAction.module.css'
 type CatalogEntry = SubagentCatalogSnapshot['entries'][number]
 type Catalogs = SessionListState['subagentsByParent']
 
+/** Catalog inputs the action renders. Identity stays put while those inputs do. */
+interface CatalogView {
+  catalogs: Catalogs
+  summaries: SessionListState['byId']
+}
+
+/** Whether one row still carries the facts the catalog draws. */
+function sameCatalogSummary(left: SessionSummary, right: SessionSummary): boolean {
+  return left.running === right.running
+    && left.parentId === right.parentId
+    && left.origin === right.origin
+    && left.projectionValues?.subagentTiming === right.projectionValues?.subagentTiming
+    && left.projectionValues?.tokenUsage === right.projectionValues?.tokenUsage
+}
+
+/** One list summary, or undefined when the id is absent. */
+function summaryAt(summaries: SessionListState['byId'], id: SessionId): SessionSummary | undefined {
+  return summaries[id]
+}
+
+/** True when `id` is `root` or a subagent descendant of it. */
+function underCatalogRoot(
+  id: SessionId,
+  root: SessionId,
+  summaries: SessionListState['byId'],
+): boolean {
+  if (id === root) return true
+  const seen = new Set<SessionId>()
+  let currentId = id
+  while (!seen.has(currentId)) {
+    seen.add(currentId)
+    const summary = summaryAt(summaries, currentId)
+    if (summary === undefined || summary.origin !== 'subagent' || summary.parentId === undefined) return false
+    if (summary.parentId === root) return true
+    currentId = summary.parentId
+  }
+  return false
+}
+
+/**
+ * Whether a list publication changes this session's catalog or a descendant row the menu draws.
+ * Title and unrelated projection keys do not.
+ * @param previous - the view last rendered.
+ * @param next - the view the store just published.
+ * @param root - the session whose catalog is open.
+ * @returns true when the action can keep the previous view object.
+ */
+export function sameCatalogView(previous: CatalogView, next: CatalogView, root: SessionId): boolean {
+  if (previous.catalogs !== next.catalogs) return false
+  const ids = new Set<SessionId>([
+    ...(Object.keys(previous.summaries) as SessionId[]),
+    ...(Object.keys(next.summaries) as SessionId[]),
+  ])
+  for (const id of ids) {
+    const left = previous.summaries[id]
+    const right = next.summaries[id]
+    if (left === right) continue
+    const touched = (right !== undefined && underCatalogRoot(id, root, next.summaries))
+      || (left !== undefined && underCatalogRoot(id, root, previous.summaries))
+    if (!touched) continue
+    if (left === undefined || right === undefined || !sameCatalogSummary(left, right)) return false
+  }
+  return true
+}
+
 /** Business actions supplied by the slot registration. */
 export interface SubagentCatalogInjected {
   openChild: (address: SubagentAddress) => void
@@ -450,8 +515,16 @@ function CatalogRows({
 export function SubagentCatalogAction({
   sessionId, useSessions, openChild, refresh, setCatalogOpen, t,
 }: SubagentCatalogActionProps) {
-  const catalogs = useSessions(state => state.subagentsByParent)
-  const summaries = useSessions(state => state.byId)
+  const catalogCache = useRef<CatalogView | undefined>(undefined)
+  const catalogView = useSessions((state) => {
+    const next: CatalogView = { catalogs: state.subagentsByParent, summaries: state.byId }
+    const previous = catalogCache.current
+    if (previous !== undefined && sameCatalogView(previous, next, sessionId)) return previous
+    catalogCache.current = next
+    return next
+  })
+  const catalogs = catalogView.catalogs
+  const summaries = catalogView.summaries
   const catalog = catalogs[sessionId]
   const [open, setOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())

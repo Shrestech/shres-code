@@ -81,11 +81,11 @@ export function ConversationSessionHeader({
   const hideChrome = blank && composerPhase === 'blank'
   // Counted from the retained list mirror rather than the panel's subagent
   // catalog: the trigger count must be current while the panel stays closed.
-  const summaries = useSessions(s => s.byId)
-  const runningDescendants = useMemo(
-    () => indexSubagentDescendants(summaries).get(sessionId)?.runningCount ?? 0,
-    [sessionId, summaries],
-  )
+  const runningDescendants = useSessions((state) => {
+    const summary = state.byId[sessionId]
+    if (summary?.runningDescendantCount !== undefined) return summary.runningDescendantCount
+    return indexSubagentDescendants(state.byId).get(sessionId)?.runningCount ?? 0
+  })
   const activityRunningId = useId()
   // Open state lives in the session's chat store so a view's reveal closes the popover.
   const activityOpen = useStore(s => s.activityOpen)

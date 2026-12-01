@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { bindSnapshotSelector } from '@shres-code/shres-code-client-web-react'
+import { createSnapshotStore } from '@shres-code/shres-code-client-runtime/client'
 import type {
   SessionId, SessionListState, SessionSummary, WorkspaceId, WorkspaceListState, WorkspaceView,
 } from '@shres-code/shres-code-client-runtime/client'
@@ -1211,5 +1212,25 @@ describe('WorkspaceBrowser', () => {
     fireEvent.change(screen.getByPlaceholderText('Search sessions...'), { target: { value: 'needle' } })
     const row = screen.getByText('Needle A').closest('[role="treeitem"]') as HTMLElement
     expect(row.hasAttribute('draggable')).toBe(false)
+  })
+
+  it('updates a row title from the list store while the ids array stays put', () => {
+    const first = summary('alpha-s', 1)
+    const sessions = sessionState([first])
+    const store = createSnapshotStore(sessions)
+    const b = mount({
+      useSessions: bindSnapshotSelector(store),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['alpha-s'])])),
+    })
+    act(() => { b.store.actions.setGroupExpanded('alpha', true) })
+    expect(screen.getByText('alpha-s')).toBeTruthy()
+    act(() => {
+      store.set({
+        ...sessions,
+        byId: { [first.id]: { ...first, displayTitle: 'Renamed', title: 'Renamed' } },
+      })
+    })
+    expect(screen.getByText('Renamed')).toBeTruthy()
+    expect(screen.queryByText('alpha-s')).toBeNull()
   })
 })

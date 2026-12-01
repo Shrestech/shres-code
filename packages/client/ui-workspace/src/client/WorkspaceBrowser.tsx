@@ -9,7 +9,7 @@
  * menu in between; the flow and its error dialog live in WorkspacePicker
  * (same package — direct composition, no slot between them).
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import {
   Button, IconCloseFill14, IconPersonalizationOutline16,
@@ -20,8 +20,12 @@ import type {
 } from '@shres-code/shres-code-client-runtime/client'
 import type { WorkspaceBrowserProps } from './contract/slots.ts'
 import type { SessionNode, SessionOrderBy } from './tree.ts'
-import { deriveFlat, deriveGroups, derivePinned, deriveRunning, deriveSearchResults, UNGROUPED_KEY } from './tree.ts'
+import {
+  deriveFlat, deriveGroups, derivePinned, deriveRunning, deriveSearchResults,
+  sameBrowserStructure, sameSearchList, sessionDisplayNode, UNGROUPED_KEY,
+} from './tree.ts'
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './rows/Rows.tsx'
+import type { RowDragProps } from './rows/Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY } from './stores.ts'
 import { WorkspacePickFlow } from './WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
@@ -249,12 +253,85 @@ type SessionTreeProps = Pick<
   onPin: (sessionId: SessionNode['id']) => void
 }
 
+/**
+ * Keep the last list whose structure (or search titles) still matches.
+ * A title or projection storm then does not re-render the browser body.
+ */
+function useStableSessions(
+  useSessions: WorkspaceBrowserProps['useSessions'],
+  same: (previous: SessionListState, next: SessionListState) => boolean,
+): SessionListState {
+  const cache = useRef<SessionListState | undefined>(undefined)
+  return useSessions((state) => {
+    const previous = cache.current
+    if (previous !== undefined && same(previous, state)) return previous
+    cache.current = state
+    return state
+  })
+}
+
+interface LiveSessionRowProps {
+  id: SessionNode['id']
+  useSessions: WorkspaceBrowserProps['useSessions']
+  fallback: SessionNode
+  currentId: SessionListState['current']
+  now: number
+  onOpen: (id: SessionNode['id']) => void
+  onRename: (id: SessionNode['id'], currentTitle: string) => void
+  onFork: (id: SessionNode['id']) => void
+  onArchive: (id: SessionNode['id']) => void
+  onPin: (id: SessionNode['id']) => void
+  pinned: boolean
+  flat?: boolean
+  drag?: RowDragProps
+  t: WorkspaceBrowserProps['t']
+}
+
+/** Skip a parent render while no drag is active and the row's own inputs are unchanged. */
+function liveRowQuiet(previous: LiveSessionRowProps, next: LiveSessionRowProps): boolean {
+  if (previous.drag?.active === true || next.drag?.active === true) return false
+  return previous.id === next.id
+    && previous.currentId === next.currentId
+    && previous.pinned === next.pinned
+    && previous.flat === next.flat
+    && previous.now === next.now
+    && previous.onOpen === next.onOpen
+    && previous.onRename === next.onRename
+    && previous.onFork === next.onFork
+    && previous.onArchive === next.onArchive
+    && previous.onPin === next.onPin
+    && previous.t === next.t
+    && previous.useSessions === next.useSessions
+}
+
+/** One session row. It subscribes to its own summary, so a title update does not render its siblings. */
+const LiveSessionRow = memo(function LiveSessionRow(props: LiveSessionRowProps) {
+  const live = props.useSessions(state => sessionDisplayNode(state.byId[props.id]))
+  return (
+    <SessionNodeItem
+      node={live ?? props.fallback}
+      currentId={props.currentId}
+      now={props.now}
+      onOpen={props.onOpen}
+      onRename={props.onRename}
+      onFork={props.onFork}
+      onArchive={props.onArchive}
+      onPin={props.onPin}
+      pinned={props.pinned}
+      {...props.flat === true ? { flat: true } : {}}
+      {...props.drag === undefined ? {} : { drag: props.drag }}
+      t={props.t}
+    />
+  )
+}, liveRowQuiet)
+
 /** Pinned and Running shortcut lists; omitted while both are empty. */
 function SessionHighlights({
-  list, archivedSessionIds, pinnedSessionIds, currentId, now,
+  list, useSessions, archivedSessionIds, pinnedSessionIds, currentId, now,
   onOpen, onRename, onFork, onArchive, onPin, t,
 }: {
   list: SessionListState
+  useSessions: WorkspaceBrowserProps['useSessions']
   archivedSessionIds: readonly SessionNode['id'][]
   pinnedSessionIds: readonly string[]
   currentId: SessionListState['current']
@@ -276,9 +353,11 @@ function SessionHighlights({
   )
   if (pinned.length === 0 && running.length === 0) return null
   const renderRow = (node: SessionNode) => (
-    <SessionNodeItem
+    <LiveSessionRow
       key={node.id}
-      node={node}
+      id={node.id}
+      useSessions={useSessions}
+      fallback={node}
       currentId={currentId}
       now={now}
       onOpen={onOpen}
@@ -316,7 +395,7 @@ function SessionTree({
   groupExpansion, setGroupExpanded,
   sessionOrderByAccount, sessionUpdatedAtByAccount, syncSessionOrderAccount, setSessionOrder, t,
 }: SessionTreeProps) {
-  const list = useSessions(s => s)
+  const list = useStableSessions(useSessions, sameBrowserStructure)
   const current = list.current
   const [expandedSessionGroups, setExpandedSessionGroups] = useState<string[]>([])
   // Transient drag marker state; the selected mode owns the resulting order.
@@ -453,6 +532,7 @@ function SessionTree({
       >
         <SessionHighlights
           list={list}
+          useSessions={useSessions}
           archivedSessionIds={archivedSessionIds}
           pinnedSessionIds={pinnedSessionIds}
           currentId={current}
@@ -583,9 +663,11 @@ function SessionTree({
                   },
                 }
                 return (
-                  <SessionNodeItem
+                  <LiveSessionRow
                     key={node.id}
-                    node={node}
+                    id={node.id}
+                    useSessions={useSessions}
+                    fallback={node}
                     currentId={current}
                     now={now}
                     onOpen={open}
@@ -642,7 +724,7 @@ function FlatList({
   | 'setSessionOrder'
   | 't'
 >) {
-  const list = useSessions(s => s)
+  const list = useStableSessions(useSessions, sameBrowserStructure)
   const baseRows = useMemo(
     () => deriveFlat(list, archivedSessionIds),
     [list, archivedSessionIds],
@@ -700,6 +782,7 @@ function FlatList({
       <div className={clsx(css.list, css.flatList)} role="tree" aria-label={t('section.sessions')}>
         <SessionHighlights
           list={list}
+          useSessions={useSessions}
           archivedSessionIds={archivedSessionIds}
           pinnedSessionIds={pinnedSessionIds}
           currentId={list.current}
@@ -717,18 +800,20 @@ function FlatList({
         {rows.map((node) => {
           const active = drag !== null
           return (
-            <SessionNodeItem
+            <LiveSessionRow
               key={node.id}
-              node={node}
+              id={node.id}
+              useSessions={useSessions}
+              fallback={node}
               currentId={list.current}
               now={now}
+              flat
               onOpen={open}
               onRename={onSessionRename}
               onFork={forkSession}
               onArchive={onSessionArchive}
               onPin={onPin}
               pinned={pinnedSessionIds.includes(node.id)}
-              flat
               drag={{
                 start: () => {
                   dropCommitted.current = false
@@ -782,7 +867,7 @@ function SearchResults({
   remote: RemoteSearchState
   resultLimit: number
 }) {
-  const list = useSessions(s => s)
+  const list = useStableSessions(useSessions, sameSearchList)
   const currentRemote = remote.query === query
     ? remote
     : { query, status: 'loading' as const, items: [], hasMore: false }

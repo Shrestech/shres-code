@@ -75,8 +75,10 @@ export interface SessionSummary {
   projectionValues?: Readonly<Partial<SessionProjectionMap>>
   /**
    * Running descendants reached through uninterrupted subagent-origin lineage.
-   * Absent means zero. Recomputed only when running, parent, or origin changes,
-   * so a title or projection update does not mint a new summary for ancestors.
+   * The list store sets this on every published summary, including zero.
+   * A summary built outside the store may omit it; readers treat absence as zero.
+   * Recomputed only when running, parent, or origin changes, so a title or
+   * projection update does not mint a new summary for ancestors.
    */
   runningDescendantCount?: number
 }
@@ -792,7 +794,7 @@ export class SessionRuntime implements ISessions {
     }
     for (const [id, summary] of Object.entries(byId) as [SessionId, SessionSummary][]) {
       const count = this.descendantCounts.get(id)?.runningCount ?? 0
-      const counted = count === 0 ? summary : { ...summary, runningDescendantCount: count }
+      const counted = { ...summary, runningDescendantCount: count }
       const previous = this.publishedSummaries.get(id)
       byId[id] = previous !== undefined && sameSummary(previous, counted) ? previous : counted
     }

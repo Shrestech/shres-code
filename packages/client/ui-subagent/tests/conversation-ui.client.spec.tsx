@@ -6,7 +6,7 @@ import type {
   SessionId, SessionListState, SessionSummary, SubagentCatalogSnapshot,
 } from '@shres-code/shres-code-client-runtime/client'
 import {
-  SubagentCatalogAction, type SubagentCatalogActionProps,
+  sameCatalogView, SubagentCatalogAction, type SubagentCatalogActionProps,
 } from '../src/client/SubagentCatalogAction.tsx'
 import { SubagentReadOnlyComposer } from '../src/client/SubagentReadOnlyComposer.tsx'
 import { en } from '../src/client/locales.ts'
@@ -633,6 +633,71 @@ describe('SubagentCatalogAction', () => {
     expect(screen.queryByRole('button')).toBeNull()
     expect(empty.setCatalogOpen).toHaveBeenCalledWith(PARENT, false)
     expect(empty.setCatalogOpen).toHaveBeenCalledWith(CHILD, false)
+  })
+})
+
+describe('sameCatalogView', () => {
+  const root = PARENT
+  const child = summary(CHILD, 1)
+  const catalogs = { [PARENT]: catalog() }
+  const view = (summaries: SessionListState['byId']) => ({ catalogs, summaries })
+
+  it('ignores an unrelated title and notices a descendant token or a catalog replacement', () => {
+    const base = view({ [CHILD]: { ...child, origin: 'subagent', parentId: PARENT, running: true } })
+    expect(sameCatalogView(base, base, root)).toBe(true)
+    expect(sameCatalogView(base, {
+      catalogs: { [PARENT]: catalog({ state: 'loading' }) },
+      summaries: base.summaries,
+    }, root)).toBe(false)
+    const titled = view({
+      [CHILD]: { ...base.summaries[CHILD]!, displayTitle: 'renamed', title: 'renamed' },
+    })
+    expect(sameCatalogView(base, titled, root)).toBe(true)
+    const tokens = view({
+      [CHILD]: {
+        ...base.summaries[CHILD]!,
+        projectionValues: {
+          tokenUsage: {
+            uncachedInputTokens: 1, unreportedInputTokens: 0, outputTokens: 0,
+            cacheReadTokens: 0, cacheWriteTokens: 0,
+          },
+        },
+      },
+    })
+    expect(sameCatalogView(base, tokens, root)).toBe(false)
+    const stranger = summary('stranger' as SessionId, 2)
+    expect(sameCatalogView(
+      view({ ...base.summaries, [stranger.id]: stranger }),
+      view({ ...base.summaries, [stranger.id]: { ...stranger, displayTitle: 'other' } }),
+      root,
+    )).toBe(true)
+    expect(sameCatalogView(base, view({}), root)).toBe(false)
+    expect(sameCatalogView(view({}), base, root)).toBe(false)
+    const loopA = 'loop-a' as SessionId
+    const loopB = 'loop-b' as SessionId
+    const looped = view({
+      [loopA]: { ...summary(loopA, 1), origin: 'subagent', parentId: loopB },
+      [loopB]: { ...summary(loopB, 1), origin: 'subagent', parentId: loopA },
+    })
+    const loopedNext = view({
+      [loopA]: { ...summary(loopA, 1), origin: 'subagent', parentId: loopB, displayTitle: 'moved' },
+      [loopB]: looped.summaries[loopB]!,
+    })
+    expect(sameCatalogView(looped, loopedNext, root)).toBe(true)
+    const orphan = view({
+      [CHILD]: { ...child, origin: 'subagent' },
+    })
+    expect(sameCatalogView(base, orphan, root)).toBe(false)
+    const rootSummary = summary(PARENT, 3)
+    const withRoot = view({ ...base.summaries, [PARENT]: rootSummary })
+    expect(sameCatalogView(withRoot, view({
+      ...base.summaries,
+      [PARENT]: { ...rootSummary, displayTitle: 'parent title' },
+    }), root)).toBe(true)
+    expect(sameCatalogView(withRoot, view({
+      ...base.summaries,
+      [PARENT]: { ...rootSummary, running: true },
+    }), root)).toBe(false)
   })
 })
 
