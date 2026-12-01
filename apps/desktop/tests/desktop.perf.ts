@@ -76,7 +76,7 @@ const BULK_SESSIONS = 1_000
 /** A bulk session that is not the open one, so its frames update a background projection. */
 const STREAM_SESSION_ID = 'fx-bulk-0500'
 /** ~10 s of frames into a non-current session while the current session stays idle. */
-const SESSION_LIST_STORM = { chunkCount: 40_000, chunksPerInterval: 64, intervalMs: 16 } as const
+const PROJECTION_STORM = { chunkCount: 40_000, chunksPerInterval: 64, intervalMs: 16 } as const
 /** One turn, 60 steps of 200 chunks, with a tool round closing every step (~10 s of pacing). */
 const AGENTIC_TURN = { steps: 60, chunksPerStep: 200, chunksPerInterval: 20, intervalMs: 16 } as const
 
@@ -837,7 +837,7 @@ interface AgenticTurnPlan {
   readonly intervalMs: number
 }
 
-interface SessionListStormReport {
+interface SidebarProjectionStormReport {
   readonly sessions: number
   readonly sidebarRows: number
   readonly streamingSessionId: string
@@ -881,9 +881,22 @@ interface AgenticTurnReport {
   readonly taskMs: number
   readonly layoutMs: number
   readonly recalcStyleMs: number
-  readonly perStepScriptMs: readonly number[]
-  readonly stepBoundaryTotalMs: number
-  readonly stepBoundaryMaxMs: number
+  /**
+   * Fixture-measured wall time per closed step, one entry per step. The step
+   * spans its first chunk to its tool round's result, so it is pacing plus
+   * renderer work, not renderer work alone.
+   */
+  readonly stepWallMs: readonly number[]
+  readonly stepWallTotalMs: number
+  readonly stepWallMaxMs: number
+  /**
+   * CDP script-time samples taken when a poll observed closed steps. One entry
+   * covers however many steps closed since the previous sample, so the entries
+   * do not divide the total cleanly and never claim to.
+   */
+  readonly stepSamples: readonly { steps: number; scriptMs: number }[]
+  readonly stepSamplesCoveredSteps: number
+  readonly stepSampleScriptMs: number
   readonly heapStartMb: number | null
   readonly heapEndMb: number | null
   readonly heapDeltaMb: number | null
@@ -891,7 +904,6 @@ interface AgenticTurnReport {
   readonly longTaskTotalMs: number
   readonly longTaskMaxMs: number
   readonly maxHeartbeatDelayMs: number
-  readonly markerRendered: boolean
   readonly consoleWarnings: number
   readonly pageErrors: number
 }
@@ -985,7 +997,7 @@ function longTaskFields(longTasks: readonly number[]): { count: number; totalMs:
  * @param page - window booted on the fixture transport with the bulk list.
  * @returns measured facts.
  */
-async function runSessionListStorm(app: ElectronApplication, page: Page): Promise<SessionListStormReport> {
+async function runProjectionStorm(app: ElectronApplication, page: Page): Promise<SidebarProjectionStormReport> {
   const session = await app.context().newCDPSession(page)
   const tripwire = watchConsole(page)
   try {
@@ -996,11 +1008,11 @@ async function runSessionListStorm(app: ElectronApplication, page: Page): Promis
     const framesBefore = await muxFrameCount(page)
     const sidebarRows = await page.getByRole('treeitem').count()
     const startedAt = performance.now()
-    await page.evaluate(startStormSource(STREAM_SESSION_ID, SESSION_LIST_STORM))
+    await page.evaluate(startStormSource(STREAM_SESSION_ID, PROJECTION_STORM))
     let state: { emitted: number } | null = null
     for (;;) {
       state = await page.evaluate(STORM_STATE_SOURCE) as { emitted: number } | null
-      if (state !== null && state.emitted >= SESSION_LIST_STORM.chunkCount) break
+      if (state !== null && state.emitted >= PROJECTION_STORM.chunkCount) break
       if (performance.now() - startedAt > STORM_TIMEOUT_MS) {
         throw new Error('desktop perf: session-list storm stalled at ' + String(state?.emitted ?? 0) + ' chunks')
       }
@@ -1021,9 +1033,9 @@ async function runSessionListStorm(app: ElectronApplication, page: Page): Promis
       streamingSessionId: STREAM_SESSION_ID,
       // The current session is idle when no Think row is running in its chat.
       currentSessionIdle: currentChatRunning === 0,
-      chunkCount: SESSION_LIST_STORM.chunkCount,
-      chunksPerInterval: SESSION_LIST_STORM.chunksPerInterval,
-      intervalMs: SESSION_LIST_STORM.intervalMs,
+      chunkCount: PROJECTION_STORM.chunkCount,
+      chunksPerInterval: PROJECTION_STORM.chunksPerInterval,
+      intervalMs: PROJECTION_STORM.intervalMs,
       emitted,
       wallMs: rounded(wallMs),
       chunksPerSecond: rounded(emitted / (wallMs / 1_000)),
@@ -1069,17 +1081,20 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
     const before = await rendererCost(session)
     const framesBefore = await muxFrameCount(page)
     const startedAt = performance.now()
-    const marker = await page.evaluate(startAgenticTurnSource(FIXTURE_SESSION_ID, AGENTIC_TURN)) as string
-    const perStepScriptMs: number[] = []
+    await page.evaluate(startAgenticTurnSource(FIXTURE_SESSION_ID, AGENTIC_TURN))
+    const stepSamples: { steps: number; scriptMs: number }[] = []
     let lastScriptMs = before.scriptMs
     let lastStep = 0
-    let state: { step: number; emitted: number } | null = null
+    let state: { step: number; emitted: number; closedStepMs: number[] } | null = null
     for (;;) {
-      state = await page.evaluate(AGENTIC_STATE_SOURCE) as { step: number; emitted: number } | null
+      state = await page.evaluate(AGENTIC_STATE_SOURCE) as
+        { step: number; emitted: number; closedStepMs: number[] } | null
       if (state !== null && state.step > lastStep) {
-        // Sample at the boundary: the delta belongs to the step that just closed.
+        // Record one sample per observation, carrying how many steps it covers:
+        // a poll may miss a boundary, and pretending otherwise would report a
+        // per-step figure the run never measured.
         const sample = await rendererCost(session)
-        perStepScriptMs.push(rounded(sample.scriptMs - lastScriptMs))
+        stepSamples.push({ steps: state.step - lastStep, scriptMs: rounded(sample.scriptMs - lastScriptMs) })
         lastScriptMs = sample.scriptMs
         lastStep = state.step
       }
@@ -1098,7 +1113,7 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
     const after = await rendererCost(session)
     const cost = costDelta(before, after)
     const longTasks = longTaskFields(probe.longTasks)
-    const rendered = await page.getByText(marker, { exact: false }).count()
+    const stepWallMs = state?.closedStepMs ?? []
     return {
       plan: AGENTIC_TURN,
       emitted,
@@ -1110,9 +1125,12 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
       taskMs: cost.taskMs,
       layoutMs: cost.layoutMs,
       recalcStyleMs: cost.recalcStyleMs,
-      perStepScriptMs,
-      stepBoundaryTotalMs: rounded(perStepScriptMs.reduce((sum, value) => sum + value, 0)),
-      stepBoundaryMaxMs: rounded(Math.max(0, ...perStepScriptMs)),
+      stepWallMs,
+      stepWallTotalMs: rounded(stepWallMs.reduce((sum, value) => sum + value, 0)),
+      stepWallMaxMs: rounded(Math.max(0, ...stepWallMs)),
+      stepSamples,
+      stepSamplesCoveredSteps: stepSamples.reduce((sum, sample) => sum + sample.steps, 0),
+      stepSampleScriptMs: rounded(stepSamples.reduce((sum, sample) => sum + sample.scriptMs, 0)),
       heapStartMb: before.heapUsedMb,
       heapEndMb: after.heapUsedMb,
       heapDeltaMb: heapDelta(before.heapUsedMb, after.heapUsedMb),
@@ -1120,7 +1138,6 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
       longTaskTotalMs: longTasks.totalMs,
       longTaskMaxMs: longTasks.maxMs,
       maxHeartbeatDelayMs: rounded(Math.max(0, probe.maxHeartbeatDelayMs)),
-      markerRendered: rendered > 0,
       consoleWarnings: tripwire.warnings.length,
       pageErrors: tripwire.errors.length,
     }
@@ -1300,18 +1317,21 @@ describe('manual desktop performance: start, stream storm, and history restore',
     }
   })
 
-  it('reports a 1,000-session sidebar while a non-current session streams', async () => {
+  it('reports a non-current projection storm under a 1,000-session sidebar', async () => {
     const world = await createWorld('sidebar')
     let shell: Shell | undefined
     try {
       shell = await launchShell(world)
       await openFixtureSession(shell, FIXTURE_URL + '&fixtureSessions=' + String(BULK_SESSIONS))
-      const report = await runSessionListStorm(shell.app, shell.page)
-      expect(report.emitted).toBe(SESSION_LIST_STORM.chunkCount)
+      const report = await runProjectionStorm(shell.app, shell.page)
+      expect(report.emitted).toBe(PROJECTION_STORM.chunkCount)
+      // The sidebar virtualizes: a rendered-row count near the session count
+      // would mean the record prices rows rather than projection work.
       expect(report.sidebarRows).toBeGreaterThan(0)
+      expect(report.sidebarRows).toBeLessThan(BULK_SESSIONS)
       expect(report.framesDelivered).toBeGreaterThan(0)
       console.info('DESKTOP_PERF_RESULT ' + JSON.stringify({
-        scenario: 'session-list-storm',
+        scenario: 'sidebar-projection-storm',
         machine: { platform: process.platform, arch: process.arch, node: process.version },
         start: shell.start,
         report,
@@ -1323,14 +1343,15 @@ describe('manual desktop performance: start, stream storm, and history restore',
     }
   })
 
-  it('reports one long agentic turn with per-step script cost', async () => {
+  it('reports one long agentic turn with per-step wall times and script samples', async () => {
     const world = await createWorld('agentic')
     let shell: Shell | undefined
     try {
       shell = await launchShell(world)
       await openFixtureSession(shell)
       const report = await runAgenticTurn(shell.app, shell.page)
-      expect(report.perStepScriptMs.length).toBe(AGENTIC_TURN.steps)
+      expect(report.stepWallMs.length).toBe(AGENTIC_TURN.steps)
+      expect(report.stepSamplesCoveredSteps).toBe(AGENTIC_TURN.steps)
       expect(report.emitted).toBe(AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep)
       expect(report.framesDelivered).toBeGreaterThan(0)
       console.info('DESKTOP_PERF_RESULT ' + JSON.stringify({

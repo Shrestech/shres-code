@@ -1457,6 +1457,12 @@ interface AgenticTurnStormState {
   /** Chunks emitted into the open step. */
   emittedInStep: number
   emitted: number
+  /**
+   * Page-time milliseconds each closed step took, from its first chunk to its
+   * tool round's `tool/result`. Recorded here rather than sampled by a
+   * consumer, so one entry per step exists no matter how a poll coalesces.
+   */
+  closedStepMs: number[]
   marker: string
   emitting: boolean
 }
@@ -2163,9 +2169,11 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
         step: 0,
         emittedInStep: 0,
         emitted: 0,
+        closedStepMs: [],
         marker,
         emitting: true,
       }
+      let stepOpenedAt = performance.now()
       activeAgenticTurnStorm = state
 
       setRunning(sessionId, true)
@@ -2234,6 +2242,8 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
           budget -= take
           if (state.emittedInStep >= chunksPerStep) {
             closeStep(state.step)
+            state.closedStepMs.push(performance.now() - stepOpenedAt)
+            stepOpenedAt = performance.now()
             state.emittedInStep = 0
             state.step += 1
             if (state.step < steps) {
@@ -2258,7 +2268,9 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
     },
     /** Return a copy so browser probes cannot mutate the active producer. */
     agenticTurnStormState(): AgenticTurnStormState | null {
-      return activeAgenticTurnStorm === null ? null : { ...activeAgenticTurnStorm }
+      return activeAgenticTurnStorm === null
+        ? null
+        : { ...activeAgenticTurnStorm, closedStepMs: [...activeAgenticTurnStorm.closedStepMs] }
     },
     /** Open one failed model step whose partial remains visible until llm/retry arrives. */
     beginModelRetry(id: string): void {
