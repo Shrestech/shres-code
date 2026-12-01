@@ -8,10 +8,11 @@
 import type { z } from 'zod'
 import type { ApiProxy, HostFrame, MuxFrame } from '../api/index.ts'
 import type { RequestPayload, ResponseValue, RpcMethodMap } from '../api/rpc-map.ts'
-import type { ClientRequest, ClientResponse, RpcMessage, RpcReceipt, RpcRequest, RpcResponse, ServerRequest } from '../api/rpc.ts'
+import type { ClientRequest, ClientResponse, RpcMessage, RpcReceipt, RpcRequest, RpcResponse } from '../api/rpc.ts'
 import { RpcId } from '../api/rpc.ts'
 import type { Wire } from '../api/rpc.schema.ts'
-import { rpcReceiptSchema, serverRequestSchema, serverResponseSchema } from '../api/rpc.schema.ts'
+import { rpcReceiptSchema, serverRequestSchemaWith, serverResponseSchema } from '../api/rpc.schema.ts'
+import type { ServerRequestWith } from '../api/rpc.schema.ts'
 import { hostFrameSchema, muxFrameSchema } from '../api/events.schema.ts'
 import {
   hostCreateDirectoryValueSchema, hostDescribeValueSchema,
@@ -380,6 +381,7 @@ export abstract class AbstractApiClient implements IApiClient {
     frameSchema: z.ZodType<F>,
     onOpen?: () => void,
   ): AsyncGenerator<RpcRequest<F>> {
+    const envelopeSchema = serverRequestSchemaWith(frameSchema)
     const response = await this.doFetch(new URL(path, this.resolveBase()), { signal })
     if (!response.ok || response.body === null) throw new Error(`transport failure for ${path}: HTTP ${response.status}`)
     onOpen?.()
@@ -397,17 +399,15 @@ export abstract class AbstractApiClient implements IApiClient {
           buffer = buffer.slice(boundary + 2)
           const data = chunk.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('')
           if (data === '') continue
-          let full: ServerRequest
-          let frame: F
+          let full: ServerRequestWith<F>
           try {
-            full = serverRequestSchema.parse(JSON.parse(data))
-            frame = frameSchema.parse(full.payload)
+            full = envelopeSchema.parse(JSON.parse(data))
           } catch (error) {
             console.error(`[apiproxy] dropping malformed SSE frame on ${path}:`, error)
             continue
           }
           this.onEnvelope(full)
-          yield { rpcId: full.rpcId, payload: frame }
+          yield { rpcId: full.rpcId, payload: full.payload }
         }
       }
     } finally {

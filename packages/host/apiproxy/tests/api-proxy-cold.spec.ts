@@ -322,6 +322,57 @@ describe('cold history recovery view', () => {
     expect(ctx.sessions.get(sessionId)).toBeUndefined()
     await ctx.fiber.dispose()
   })
+
+  it('serves a ranged read over the persisted prefix without activating the session', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(UserQuestionService)
+    const sessionId = sid('session-ranged-cold')
+    const meta = header(sessionId, 1000)
+    const events = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      ...[0, 1, 2, 3].map(index => ({
+        type: 'user/message',
+        seq: 1 + index,
+        time: 2 + index,
+        data: createUserMessage({ content: [{ type: 'text', text: `m${index}` }], source: { kind: 'user' } }),
+        surfaceOp: 'append',
+      })),
+      // A closed turn: an open one repairs to an interrupted record on inspection.
+      { type: 'turn/end', seq: 5, time: 6, data: { turn: 1, reason: { kind: 'completed' } } },
+    ] as SessionEvent[]
+    const stored: StoredPrefix<never> = {
+      meta,
+      events,
+      revision: SessionPersistenceRevision('ranged-cold-test:1'),
+    }
+    const backend: PersistenceBackend<never> = {
+      name: 'ranged-cold-test',
+      loadStored: id => Promise.resolve(id === sessionId ? structuredClone(stored) : undefined),
+      readStoredRevision: id => Promise.resolve(
+        id === sessionId ? SessionPersistenceRevision('ranged-cold-test:1') : undefined,
+      ),
+      appendBatch: () => Promise.resolve(),
+      commitRepair: () => Promise.resolve(),
+      list: () => Promise.resolve([structuredClone(meta)]),
+    }
+    const coordinator = new PersistenceCoordinator(ctx, backend)
+    ctx.provide('sessionPersistence', {
+      list: (signal?: AbortSignal) => backend.list(signal),
+      inspect: (id: SessionId, signal?: AbortSignal) => coordinator.inspect(id, signal),
+      locate: () => undefined,
+    } as never)
+    const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+
+    const ranged = await api.sessions.history(request({ sessionId, maxMessages: 1, toSeq: 0 }))
+    if (!ranged.result.ok) throw new Error('history failed')
+    expect(ranged.result.value.events.map(entry => entry.event.seq)).toEqual([0, 1, 2, 3, 4, 5])
+    expect(ranged.result.value.hasMore).toBe(false)
+    // A detached read is one frozen inspection: a range cuts its pages without
+    // attaching, resuming, or publishing an Agent.
+    expect(ctx.sessions.get(sessionId)).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
 })
 
 describe('Remote Agent and Session lookup policy', () => {

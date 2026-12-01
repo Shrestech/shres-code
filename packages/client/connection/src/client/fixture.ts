@@ -1194,10 +1194,10 @@ function projectionFramesOf(id: SessionId, log: readonly SessionEvent[], event: 
 
 /**
  * Message-boundary paging (mirrors the host's paging contract): count
- * maxMessages messages
- *  backwards from end, cut at a turn/start boundary.
- Entries carry pagination-time views
- *  (the host analogue computes viewFor per entry at page time). */
+ * maxMessages messages backwards from end, cut at a turn/start boundary.
+ * Entries carry pagination-time views (the host analogue computes viewFor per
+ * entry at page time).
+ */
 function pageOf(
   log: readonly SessionEvent[],
   beforeSeq: number | undefined,
@@ -1221,6 +1221,43 @@ function pageOf(
     return view === undefined ? { event } : { event, view }
   })
   return { events, hasMore: start > 0 }
+}
+
+/** Page cap mirroring the Host's default `historyRangeMaxPages`. */
+const FIXTURE_HISTORY_RANGE_MAX_PAGES = 16
+
+/** Byte budget mirroring the Host's default `historyRangeMaxBytes`. */
+const FIXTURE_HISTORY_RANGE_MAX_BYTES = 2 * 1024 * 1024
+
+/**
+ * One transcript read over a fixture log, mirroring the host's ranged read:
+ * a request carrying `toSeq` keeps cutting pages back from the same log until
+ * a page reaches it, the log start, the page cap, or the byte budget, and
+ * answers them as one window with the oldest page's `hasMore`. The first page
+ * is always served, so a bounded read still returns something to continue from.
+ * @param log - the fixture session's events.
+ * @param request - the wire read request.
+ * @returns the events oldest-first and whether older events remain.
+ */
+function historyOf(
+  log: readonly SessionEvent[],
+  request: { beforeSeq?: number; toSeq?: number; maxMessages?: number },
+): { events: HistoryEntry[]; hasMore: boolean } {
+  const pages: HistoryEntry[][] = []
+  let beforeSeq = request.beforeSeq
+  let hasMore = true
+  let bytes = 0
+  while (hasMore && pages.length < FIXTURE_HISTORY_RANGE_MAX_PAGES) {
+    const page = pageOf(log, beforeSeq, request.maxMessages ?? 50)
+    pages.push(page.events)
+    hasMore = page.hasMore
+    const firstSeq = page.events[0]?.event.seq
+    if (firstSeq === undefined || request.toSeq === undefined || firstSeq <= request.toSeq) break
+    bytes += JSON.stringify(page.events).length
+    if (bytes > FIXTURE_HISTORY_RANGE_MAX_BYTES) break
+    beforeSeq = firstSeq
+  }
+  return { events: pages.reverse().flat(), hasMore }
 }
 
 /** Fixture mirror of host session-scoped attachment authorization. */
@@ -2586,7 +2623,7 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
       history: async (request) => {
         const log = logs.get(request.payload.sessionId) ?? []
         // Snapshot at request time, deliver after the transit delay (mirrors a real host under latency).
-        const page = pageOf(log, request.payload.beforeSeq, request.payload.maxMessages ?? 50)
+        const page = historyOf(log, request.payload)
         // Tail page carries the projections block (host parallel: one consistent
         // cut over the registered units; asOfSeq = window tail seq, -1 on an
         // empty log — the host's session.seq-1 convention).
@@ -2738,7 +2775,7 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
         const log = logs.get(request.payload.childSessionId) ?? []
         return Promise.resolve(ok(
           request,
-          pageOf(log, request.payload.beforeSeq, request.payload.maxMessages ?? 50),
+          historyOf(log, request.payload),
         ))
       },
       prompt: request => Promise.resolve(ok(request, {

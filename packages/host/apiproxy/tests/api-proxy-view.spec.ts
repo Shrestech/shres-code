@@ -64,6 +64,36 @@ function appendExtension(session: Session, type: string, data: unknown): Session
   return (session.append as unknown as (type: string, data: unknown) => SessionEvent)(type, data)
 }
 
+/**
+ * Build a four-turn session under one proxy and read it back with the given
+ * gateway defaults: the byte-budget cases need two identical logs, and one
+ * context serves one gateway.
+ * @param defaults - gateway defaults the read runs under.
+ * @param payload - the history request beyond the session id.
+ * @returns the served value and the log's event count.
+ */
+async function readFourTurns(
+  defaults: { historyRangeMaxPages?: number; historyRangeMaxBytes?: number },
+  payload: { maxMessages?: number; toSeq?: number },
+): Promise<{ value: { events: { event: SessionEvent }[]; hasMore: boolean }; logLength: number }> {
+  const { ctx } = await harness()
+  const session = ctx.sessions.create()
+  ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+  for (let turn = 1; turn <= 4; turn++) {
+    session.append('turn/start', { turn })
+    appendUserText(session, `prompt ${turn}`)
+    appendAssistantText(session, `reply ${turn}`, turn)
+  }
+  const api = createApiProxy(ctx, {
+    defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+    cwd: '/tmp',
+    ...defaults,
+  })
+  const response = await api.sessions.history({ rpcId: RpcId('t-four-turns'), payload: { sessionId: session.id, ...payload } })
+  if (!response.result.ok) throw new Error('history failed')
+  return { value: response.result.value, logLength: session.events.length }
+}
+
 async function harness(): Promise<{ ctx: Context }> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
@@ -285,6 +315,146 @@ describe('mux live view computation', () => {
     expect(page.map(event => event.seq)).toEqual(page.map((_event, index) => third.seq + index))
   })
 
+  it('reads a released window back in one call, contiguous across page boundaries', async () => {
+    const { ctx } = await harness()
+    const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    for (let turn = 1; turn <= 4; turn++) {
+      session.append('turn/start', { turn })
+      appendUserText(session, `prompt ${turn}`)
+      appendAssistantText(session, `reply ${turn}`, turn)
+    }
+    const tailPage = await api.sessions.history({
+      rpcId: RpcId('t-range-tail'),
+      payload: { sessionId: session.id, maxMessages: 2 },
+    })
+    if (!tailPage.result.ok) throw new Error('unreachable')
+    expect(tailPage.result.value.hasMore).toBe(true)
+    const tailFirst = tailPage.result.value.events[0]?.event.seq
+    expect(tailFirst).toBeGreaterThan(0)
+
+    const ranged = await api.sessions.history({
+      rpcId: RpcId('t-range'),
+      payload: { sessionId: session.id, maxMessages: 2, toSeq: 0 },
+    })
+    if (!ranged.result.ok) throw new Error('unreachable')
+    // One response carries every page the tail-first page still needed, oldest first,
+    // with no hole where a page boundary sat in the page-by-page path.
+    expect(ranged.result.value.events.map(entry => entry.event.seq))
+      .toEqual(Array.from({ length: session.events.length }, (_unused, index) => index))
+    expect(ranged.result.value.hasMore).toBe(false)
+  })
+
+  it('stops a ranged read at the deployment page cap and reports the older remainder', async () => {
+    const { ctx } = await harness()
+    const api = createApiProxy(ctx, {
+      defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+      cwd: '/tmp',
+      historyRangeMaxPages: 2,
+    })
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    for (let turn = 1; turn <= 4; turn++) {
+      session.append('turn/start', { turn })
+      appendUserText(session, `prompt ${turn}`)
+      appendAssistantText(session, `reply ${turn}`, turn)
+    }
+    const ranged = await api.sessions.history({
+      rpcId: RpcId('t-range-capped'),
+      payload: { sessionId: session.id, maxMessages: 2, toSeq: 0 },
+    })
+    if (!ranged.result.ok) throw new Error('unreachable')
+    const seqs = ranged.result.value.events.map(entry => entry.event.seq)
+    const firstSeq = seqs[0] as number
+    expect(seqs).toEqual(Array.from({ length: seqs.length }, (_unused, index) => firstSeq + index))
+    expect(seqs.length).toBeLessThan(session.events.length)
+    // The cap is a response bound, not a silent truncation: the client resumes
+    // from the oldest seq of this window.
+    expect(ranged.result.value.hasMore).toBe(true)
+  })
+  it('stops a ranged read at its byte budget and serves the newest page it has', async () => {
+    const firstPage = await readFourTurns({}, { maxMessages: 2 })
+    const ranged = await readFourTurns({}, { maxMessages: 2, toSeq: 0 })
+    const capped = await readFourTurns({ historyRangeMaxBytes: 1 }, { maxMessages: 2, toSeq: 0 })
+    const cappedSeqs = capped.value.events.map(entry => entry.event.seq)
+    // One page: the first page alone already passes a 1-byte budget, and a bounded
+    // read still serves the page it has instead of answering empty.
+    expect(cappedSeqs).toEqual(firstPage.value.events.map(entry => entry.event.seq))
+    expect(capped.value.hasMore).toBe(true)
+    expect(ranged.value.events.length).toBeGreaterThan(capped.value.events.length)
+  })
+
+  it('stops after the page that passes the byte budget, so an exact budget still fits one more', async () => {
+    const firstPage = await readFourTurns({}, { maxMessages: 2 })
+    const pageBytes = Buffer.byteLength(JSON.stringify(firstPage.value.events.map(entry => entry.event)))
+    const exact = await readFourTurns({ historyRangeMaxBytes: pageBytes }, { maxMessages: 2, toSeq: 0 })
+    const exactSeqs = exact.value.events.map(entry => entry.event.seq)
+    expect(exactSeqs.length).toBeGreaterThan(firstPage.value.events.length)
+    expect(exactSeqs.length).toBeLessThan(exact.logLength)
+    expect(exact.value.hasMore).toBe(true)
+  })
+
+  it('serves a page larger than the whole budget instead of answering empty', async () => {
+    const { ctx } = await harness()
+    const base = { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' }
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'small prompt')
+    appendAssistantText(session, 'small reply', 1)
+    session.append('turn/start', { turn: 2 })
+    appendUserText(session, 'big prompt')
+    appendAssistantText(session, 'x'.repeat(256 * 1024), 1)
+    const capped = await createApiProxy(ctx, { ...base, historyRangeMaxBytes: 1024 }).sessions.history({
+      rpcId: RpcId('t-oversized'),
+      payload: { sessionId: session.id, maxMessages: 1, toSeq: 0 },
+    })
+    if (!capped.result.ok) throw new Error('unreachable')
+    const seqs = capped.result.value.events.map(entry => entry.event.seq)
+    expect(seqs.length).toBeGreaterThan(0)
+    expect(seqs.at(-1)).toBe(session.seq - 1)
+    // Older turns are still ahead of the client, so the window is a prefix to continue from.
+    expect(capped.result.value.hasMore).toBe(true)
+  })
+
+  it('pairs a tool result with a call on an older page of the same ranged read', async () => {
+    const { ctx } = await harness()
+    const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'first prompt')
+    session.append('tool/call', { turn: 1, step: 1, callId: CallId('c-cross'), name: 'term', arguments: '{"cmd":"ls"}' })
+    appendAssistantText(session, 'first reply', 1)
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 2 })
+    appendUserText(session, 'second prompt')
+    session.append('tool/result', {
+      turn: 2, step: 1,
+      message: createToolResultMessage({ callId: CallId('c-cross'), content: [{ type: 'text', text: 'listing' }], isError: false }),
+    }, { surfaceOp: 'append' })
+    appendAssistantText(session, 'second reply', 1)
+
+    const resultView = (response: Awaited<ReturnType<typeof api.sessions.history>>) => {
+      if (!response.result.ok) throw new Error('unreachable')
+      const entry = response.result.value.events.find(item => item.event.type === 'tool/result')
+      return entry === undefined || !('view' in entry) ? undefined : entry.view
+    }
+    const tailPage = await api.sessions.history({
+      rpcId: RpcId('t-cross-tail'),
+      payload: { sessionId: session.id, maxMessages: 2 },
+    })
+    // The tail page starts at turn 2, so the call it pairs with is outside that window.
+    expect(resultView(tailPage)).toBeUndefined()
+    const ranged = await api.sessions.history({
+      rpcId: RpcId('t-cross-range'),
+      payload: { sessionId: session.id, maxMessages: 2, toSeq: 0 },
+    })
+    // Presenters run against the whole returned window, so a page boundary inside
+    // one response cannot cost the pairing.
+    expect(resultView(ranged)).toEqual({ for: 'result', view: { card: 'terminal', output: 'done' } })
+  })
   it('paginates a message with many provenance sources without variadic argument expansion', async () => {
     const { ctx } = await harness()
     const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })

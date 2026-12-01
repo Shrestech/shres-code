@@ -78,9 +78,12 @@ export interface SubagentsApi {
    * Reads one healthy catalog child's transcript — the in-memory snapshot of
    * a live child, the persisted log of a cold one — with ordinary
    * message-aligned pagination and render intents, without Agent activation.
+   * `toSeq` reads several consecutive pages in one call exactly as
+   * `session.history` does: contiguous by construction, bounded by the
+   * deployment's page cap.
    */
   history(
-    request: RpcRequest<SubagentAddress & { beforeSeq?: number; maxMessages?: number }>,
+    request: RpcRequest<SubagentAddress & { beforeSeq?: number; toSeq?: number; maxMessages?: number }>,
     signal?: AbortSignal,
   ): Promise<RpcResponse<{
     events: HistoryEntry[]
