@@ -688,9 +688,10 @@ export class Session implements SessionFace {
    * Reload a released window far enough back to preserve saved scroll anchors.
    *
    * The remembered first seq travels as `toSeq`, so a Host that serves ranges
-   * answers the whole window in one round trip. The page-by-page path below
-   * remains for a Host that stopped at its page cap before reaching that seq:
-   * it continues from the oldest event already received and stops the same way.
+   * answers the whole window in one round trip. The continuation below covers a
+   * Host that stopped at a bound before reaching that seq: it asks for another
+   * range from the oldest event already received, so a bounded response costs
+   * one further round trip rather than one per page it did not fit.
    */
   private async openHistory(generation: number): ReturnType<Session['history']> {
     const releasedBaseSeq = this.releasedBaseSeq
@@ -706,7 +707,7 @@ export class Session implements SessionFace {
     let firstSeq = value.events[0]?.event.seq
     let hasMore = value.hasMore
     while (hasMore && firstSeq !== undefined && firstSeq > releasedBaseSeq) {
-      const older = await this.history({ beforeSeq: firstSeq, maxMessages: PAGE_MESSAGES })
+      const older = await this.history({ beforeSeq: firstSeq, toSeq: releasedBaseSeq, maxMessages: PAGE_MESSAGES })
       if (generation !== this.openGeneration || !older.result.ok) return older
       const page = older.result.value
       if (page.events.length === 0) {

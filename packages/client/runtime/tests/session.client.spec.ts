@@ -224,21 +224,42 @@ describe('open', () => {
     expect(session.getSnapshot()).toMatchObject({ openState: 'open', hasMore: false })
   })
 
-  it('continues page by page when the host stopped at its page cap', async () => {
+  it('continues a host-bounded restore with further ranged reads', async () => {
     const { api, session } = makeSession()
     api.onHistory = () => histResponse(plainTurn(0, 0, 'first', 'first'))
     await session.open()
     session.releaseHistory()
-    const beforeSeqs: (number | undefined)[] = []
+    const reads: { beforeSeq?: number | undefined; toSeq?: number | undefined }[] = []
     api.onHistory = (payload) => {
-      beforeSeqs.push(payload.beforeSeq)
+      reads.push({ beforeSeq: payload.beforeSeq, toSeq: payload.toSeq })
       const first = (payload.beforeSeq ?? 18) - 6
       return histResponse(plainTurn(first, first / 6, 'Q', 'A'), first > 0)
     }
     await session.open()
-    expect(beforeSeqs).toEqual([undefined, 12, 6])
+    // A host that stopped at its page or byte bound is asked for the same lower
+    // bound from the oldest seq in hand: a bounded answer costs one further round
+    // trip, not one per page it did not fit.
+    expect(reads).toEqual([
+      { beforeSeq: undefined, toSeq: 0 },
+      { beforeSeq: 12, toSeq: 0 },
+      { beforeSeq: 6, toSeq: 0 },
+    ])
     expect(chatSeqs(session.getSnapshot())).toEqual(Array.from({ length: 18 }, (_, index) => index))
     expect(session.getSnapshot()).toMatchObject({ openState: 'open', hasMore: false })
+  })
+
+  it('asks for a released child window as one ranged subagent read', async () => {
+    const api = new FakeApiClient()
+    const address = { parentSessionId: PARENT, childSessionId: SID, mode: 'continuable' as const }
+    const session = new Session(SID, api, fakeRemote(), { address, parentAvailable: true })
+    api.onSubagentHistory = () => histResponse(plainTurn(0, 0, 'Q', 'A'))
+    await session.open()
+    session.releaseHistory()
+    await session.open()
+    expect(api.callsOf('subagent.history')).toEqual([
+      { ...address, maxMessages: 50 },
+      { ...address, maxMessages: 50, toSeq: 0 },
+    ])
   })
 
   it('rejects a ranged window with a hole instead of installing it', async () => {

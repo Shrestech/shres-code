@@ -1226,11 +1226,15 @@ function pageOf(
 /** Page cap mirroring the Host's default `historyRangeMaxPages`. */
 const FIXTURE_HISTORY_RANGE_MAX_PAGES = 16
 
+/** Byte budget mirroring the Host's default `historyRangeMaxBytes`. */
+const FIXTURE_HISTORY_RANGE_MAX_BYTES = 2 * 1024 * 1024
+
 /**
  * One transcript read over a fixture log, mirroring the host's ranged read:
  * a request carrying `toSeq` keeps cutting pages back from the same log until
- * a page reaches it, the log start, or the page cap, and answers them as one
- * window with the oldest page's `hasMore`.
+ * a page reaches it, the log start, the page cap, or the byte budget, and
+ * answers them as one window with the oldest page's `hasMore`. The first page
+ * is always served, so a bounded read still returns something to continue from.
  * @param log - the fixture session's events.
  * @param request - the wire read request.
  * @returns the events oldest-first and whether older events remain.
@@ -1242,12 +1246,15 @@ function historyOf(
   const pages: HistoryEntry[][] = []
   let beforeSeq = request.beforeSeq
   let hasMore = true
+  let bytes = 0
   while (hasMore && pages.length < FIXTURE_HISTORY_RANGE_MAX_PAGES) {
     const page = pageOf(log, beforeSeq, request.maxMessages ?? 50)
     pages.push(page.events)
     hasMore = page.hasMore
     const firstSeq = page.events[0]?.event.seq
     if (firstSeq === undefined || request.toSeq === undefined || firstSeq <= request.toSeq) break
+    bytes += JSON.stringify(page.events).length
+    if (bytes > FIXTURE_HISTORY_RANGE_MAX_BYTES) break
     beforeSeq = firstSeq
   }
   return { events: pages.reverse().flat(), hasMore }
