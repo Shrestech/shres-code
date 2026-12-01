@@ -1420,21 +1420,6 @@ describe('ConversationNodeAssembler settled evidence', () => {
     expect(settled.at(-1)?.matches).toBe(2)
   })
 
-  it('rejects settling without Location projection', () => {
-    const definition: ConversationNodeDefinition<number> = {
-      ...streamDefinition([], false),
-      locationUpdates: 'replay',
-      settles: match => match.event.type === 'step/end',
-    }
-    const assembler = new ConversationNodeAssembler(
-      new TestEventDefinitions([definition]),
-      new TestViewDefinitions([testView()]),
-    )
-    assembler.replaceWindow([input(at(1, 'step/start', { turn: 1, step: 0 }))], false)
-    expect(() => assembler.append(input(at(2, 'step/end', { turn: 1, step: 0 }))))
-      .toThrow(/settled a Match without declaring locationUpdates: 'project'/)
-  })
-
   it('rejects settling a Context that read a predecessor', () => {
     const definition: ConversationNodeDefinition<number> = {
       ...streamDefinition([], true),
@@ -1450,6 +1435,47 @@ describe('ConversationNodeAssembler settled evidence', () => {
     assembler.replaceWindow([input(at(1, 'step/start', { turn: 1, step: 0 }))], false)
     expect(() => assembler.append(input(at(2, 'step/end', { turn: 1, step: 0 }))))
       .toThrow(/settled a Context that read a predecessor Context/)
+  })
+
+  it('keeps a settled Context wired to the cells it retained', () => {
+    const rebuilds: number[] = []
+    const definition: ConversationNodeDefinition<number> = {
+      kind: 'settled-cells',
+      target: 'chat',
+      locationUpdates: 'project',
+      match: (event) => {
+        const coordinates = event.data as unknown as { turn: number; step: number }
+        if (event.type === 'step/start') return { id: `${coordinates.turn}:${coordinates.step}`, role: 'start' }
+        if (event.type === 'assistant/chunk') return { id: `${coordinates.turn}:${coordinates.step}`, role: 'update' }
+        if (event.type === 'step/end') return { id: `${coordinates.turn}:${coordinates.step}`, role: 'update' }
+        return null
+      },
+      start: () => 0,
+      update: (context, match) => match.event.type === 'assistant/chunk' ? context.state + 1 : context.state,
+      settles: match => match.event.type === 'step/end',
+      buildViewNode: (context) => {
+        rebuilds.push(context.matches.length)
+        return node(context, context.state)
+      },
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    assembler.replaceWindow([input(at(1, 'step/start', { turn: 1, step: 0 }))], false)
+    assembler.append(chunkInput(2, 1, 0))
+    assembler.append(input(at(3, 'step/end', { turn: 1, step: 0 })))
+    assembler.flush()
+    // Turn closure republishes every Step cell of its Turn, so the settled
+    // Context must still be reached through its retained cells — once, not once
+    // per released cell.
+    const before = rebuilds.length
+
+    assembler.append(input(at(4, 'turn/end', { turn: 1 })))
+    assembler.flush()
+
+    expect(rebuilds.length - before).toBe(1)
+    expect(rebuilds.at(-1)).toBe(2)
   })
 
   it('folds a later Match onto the checkpoint State', () => {

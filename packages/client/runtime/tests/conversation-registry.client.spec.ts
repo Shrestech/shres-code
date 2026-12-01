@@ -93,6 +93,22 @@ describe('Conversation registries', () => {
     expect(() => events.register(builderOnly)).toThrow(/target and buildViewNode together/)
   })
 
+  it('rejects a settling Definition that does not project Locations', async () => {
+    const { events } = await bootRegistries()
+    const settling: ConversationNodeDefinition<null> = {
+      ...eventDefinition('settling'),
+      settles: () => true,
+    }
+    const projecting: ConversationNodeDefinition<null> = {
+      ...settling,
+      locationUpdates: 'project',
+    }
+
+    expect(() => events.register(settling))
+      .toThrow(/declares settles\(\) without locationUpdates: 'project'/)
+    expect(() => events.register(projecting)).not.toThrow()
+  })
+
   it('rejects a State-only Definition as the unmatched-event fallback', async () => {
     const { events } = await bootRegistries()
     const fallback: ConversationNodeDefinition<null> = {

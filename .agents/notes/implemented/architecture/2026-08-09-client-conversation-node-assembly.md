@@ -61,7 +61,7 @@ After a successful match, the Assembler combines the raw Event, optional wire pr
 
 A Context's `matches` always remain in ascending Event `seq` order, not network arrival or pagination ingestion order. If a tail page supplies a result before an older page supplies its call, the final Match order still places the call before the result.
 
-Location can change when prepend fills a boundary or append closes one. Locations are resolved per Turn/Step cell, so the affected Matches are those whose own Step or whose Turn's lifecycle moved ([Step-scoped Location cells](2026-11-25-conversation-step-boundary-refresh.md)). The Assembler replaces their read-only Locations and replays the Context; business code does not retain an old Location copy as authority.
+Location can change when prepend fills a boundary or append closes one. Locations are resolved per Turn/Step cell, so the affected Matches are those whose own Step or whose Turn's lifecycle moved ([Step-scoped Location cells](2026-12-01-conversation-step-boundary-refresh.md)). The Assembler replaces their read-only Locations and replays the Context; business code does not retain an old Location copy as authority.
 
 #### `ConversationNodeContext`
 

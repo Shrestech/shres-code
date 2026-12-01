@@ -614,11 +614,6 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     const settled = context.matches[index]
     const start = context.start
     if (settled === undefined || start === undefined || context.state === undefined) return
-    if (context.definition.locationUpdates !== 'project') {
-      throw new Error(
-        `conversation Definition "${context.kind}" settled a Match without declaring locationUpdates: 'project'`,
-      )
-    }
     if (context.dependencies.size > 0) {
       throw new Error(
         `conversation Definition "${context.kind}" settled a Context that read a predecessor Context`,
@@ -770,13 +765,24 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     this.contextsByCell.set(cell, owners)
   }
 
-  /** Rebuild one Context's cell grouping after a prepend merges older Matches into it. */
+  /**
+   * Rebuild one Context's cell grouping after its Matches move: a prepend merges
+   * older Matches into it, and a settle releases the Matches its checkpoint
+   * State already contains.
+   */
   private indexContextCells(context: InternalContext): void {
+    const previous = new Set(context.cellMatches.keys())
     context.cellMatches.clear()
     for (let index = 0; index < context.matches.length; index++) {
       const match = context.matches[index]
       if (match === undefined) continue
       this.registerMatchCell(context, this.locationIndex.cellOf(match.event).key, index)
+    }
+    for (const cell of previous) {
+      if (context.cellMatches.has(cell)) continue
+      const owners = this.contextsByCell.get(cell)
+      owners?.delete(context)
+      if (owners?.size === 0) this.contextsByCell.delete(cell)
     }
   }
 
