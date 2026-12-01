@@ -22,6 +22,7 @@ import {
   DEFAULT_EVENT_QUEUE_MAX_BYTES,
   DEFAULT_EVENT_QUEUE_MAX_FRAMES,
   DEFAULT_FILE_VIEW_MAX_BYTES,
+  DEFAULT_HISTORY_RANGE_MAX_BYTES,
   DEFAULT_HISTORY_RANGE_MAX_PAGES,
 } from './api-proxy.ts'
 import {
@@ -75,11 +76,18 @@ export interface Config {
   fileViewMaxBytes?: number
   /**
    * Maximum pages one ranged history read may return (`session.history` with
-   * `toSeq`): the bound on how much transcript a single response carries
-   * before the client continues from the returned `hasMore`.
+   * `toSeq`).
    * @default 16
    */
   historyRangeMaxPages?: number
+  /**
+   * Approximate serialized bytes one ranged history read may carry. A read
+   * always serves its first page, then stops after the page that takes the
+   * total past this budget, so one response stays one stringify, one parse,
+   * and one window install of a known size.
+   * @default 2097152
+   */
+  historyRangeMaxBytes?: number
   /** Maximum buffered frames per live mux or host event stream; overflow closes that stream for reconnect. */
   eventQueueMaxFrames?: number
   /**
@@ -109,6 +117,7 @@ export class ApiProxyService extends Service implements ApiProxy {
     coldBlankProbeMaxBytes: z.natural().default(DEFAULT_COLD_BLANK_PROBE_MAX_BYTES),
     fileViewMaxBytes: z.natural().default(DEFAULT_FILE_VIEW_MAX_BYTES),
     historyRangeMaxPages: z.natural().min(1).default(DEFAULT_HISTORY_RANGE_MAX_PAGES),
+    historyRangeMaxBytes: z.natural().default(DEFAULT_HISTORY_RANGE_MAX_BYTES),
     eventQueueMaxFrames: z.natural().min(1).default(DEFAULT_EVENT_QUEUE_MAX_FRAMES),
     eventQueueMaxBytes: z.natural().min(1).default(DEFAULT_EVENT_QUEUE_MAX_BYTES),
   })
@@ -147,6 +156,9 @@ export class ApiProxyService extends Service implements ApiProxy {
       ...(config.historyRangeMaxPages === undefined
         ? {}
         : { historyRangeMaxPages: config.historyRangeMaxPages }),
+      ...(config.historyRangeMaxBytes === undefined
+        ? {}
+        : { historyRangeMaxBytes: config.historyRangeMaxBytes }),
       ...(config.eventQueueMaxFrames === undefined
         ? {}
         : { eventQueueMaxFrames: config.eventQueueMaxFrames }),

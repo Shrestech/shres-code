@@ -138,12 +138,19 @@ export const sessionForkValueSchema = z.object({
   sessionId: sessionIdSchema,
 }) satisfies z.ZodType<Wire<ResponseValue<'session.fork'>>>
 
+/**
+ * Ceiling for one page's message quota: twenty times the default page. The
+ * wire bounds what a caller may ask for here so no request can turn one page
+ * into the whole log; the read's byte budget bounds the response itself.
+ */
+export const HISTORY_MAX_MESSAGES_PER_PAGE = 1_000
+
 /** session.history request payload (beforeSeq/maxMessages page backwards from the window tail; toSeq reads on until a page reaches it). */
 export const sessionHistoryRequestSchema = z.object({
   sessionId: sessionIdSchema,
   beforeSeq: z.number().int().nonnegative().optional(),
   toSeq: z.number().int().nonnegative().optional(),
-  maxMessages: z.number().int().positive().optional(),
+  maxMessages: z.number().int().positive().max(HISTORY_MAX_MESSAGES_PER_PAGE).optional(),
 }) satisfies z.ZodType<Wire<RequestPayload<'session.history'>>>
 
 /** Complete provider/model selection. */

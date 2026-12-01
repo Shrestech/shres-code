@@ -139,11 +139,14 @@ export type ServerRequestWith<T> = Omit<ServerRequest, 'payload'> & { payload: T
 export function serverRequestSchemaWith<T>(
   payload: PayloadParser<T>,
 ): PayloadParser<ServerRequestWith<T>> {
+  // The frame validator is structural, not a zod schema, so it enters the
+  // object through a transform: the payload slot is validated in this same
+  // parse instead of being handed on as an opaque value.
   return z.object({
     type: z.literal('server-request'),
     rpcId: rpcIdSchema,
     method: z.string(),
-    payload: payload as z.ZodType<T>,
+    payload: z.unknown().transform(value => payload.parse(value)),
   })
 }
 

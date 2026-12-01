@@ -7,6 +7,7 @@ import {
 import { z } from 'zod'
 import {
   contentBlockSchema, sessionCancelRequestSchema, sessionCancelValueSchema, sessionCreateRequestSchema,
+  HISTORY_MAX_MESSAGES_PER_PAGE,
   sessionCreateValueSchema, sessionEventSchema, sessionHistoryRequestSchema, sessionHistoryValueSchema,
   sessionIdSchema, sessionListRequestSchema, sessionListValueSchema, sessionModelsRequestSchema,
   sessionModelsValueSchema, sessionPromptRequestSchema, sessionPromptValueSchema,
@@ -36,7 +37,7 @@ import { hostFrameSchema, muxFrameSchema, askUserQuestionItemSchema } from '../s
 import { approvalRequestIdSchema, approvalResponsePayloadSchema } from '../src/api/approvals.schema.ts'
 import { askUserQuestionAnswerSchema, questionResponsePayloadSchema } from '../src/api/questions.schema.ts'
 import { goalEditRequestSchema } from '../src/api/goals.schema.ts'
-import { subagentPromptRequestSchema } from '../src/api/subagents.schema.ts'
+import { subagentHistoryRequestSchema, subagentPromptRequestSchema } from '../src/api/subagents.schema.ts'
 
 describe('RpcId', () => {
   it('brands a raw string at zero runtime cost', () => {
@@ -221,6 +222,19 @@ describe('sessions domain schemas', () => {
     expect(sessionCreateValueSchema.parse({ sessionId: 's1' }).sessionId).toBe('s1')
     expect(sessionHistoryRequestSchema.parse({ sessionId: 's1', beforeSeq: 3, maxMessages: 5 }).beforeSeq).toBe(3)
     expect(() => sessionHistoryRequestSchema.parse({ sessionId: 's1', maxMessages: 0 })).toThrow()
+    // The wire caps one page's message quota, so no request can ask for the whole log as a page.
+    expect(sessionHistoryRequestSchema.parse({ sessionId: 's1', maxMessages: HISTORY_MAX_MESSAGES_PER_PAGE }).maxMessages)
+      .toBe(HISTORY_MAX_MESSAGES_PER_PAGE)
+    expect(() => sessionHistoryRequestSchema.parse({
+      sessionId: 's1',
+      maxMessages: HISTORY_MAX_MESSAGES_PER_PAGE + 1,
+    })).toThrow()
+    expect(() => subagentHistoryRequestSchema.parse({
+      parentSessionId: 'p1',
+      childSessionId: 'c1',
+      mode: 'continuable',
+      maxMessages: HISTORY_MAX_MESSAGES_PER_PAGE + 1,
+    })).toThrow()
     expect(sessionHistoryValueSchema.parse({
       events: [],
       hasMore: false,

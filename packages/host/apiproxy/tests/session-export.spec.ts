@@ -132,6 +132,7 @@ describe('session export compression config', () => {
       coldBlankProbeMaxBytes: 1024,
       fileViewMaxBytes: 512 * 1024,
       historyRangeMaxPages: 16,
+      historyRangeMaxBytes: 2 * 1024 * 1024,
       eventQueueMaxFrames: 4_096,
       eventQueueMaxBytes: 2 * 1024 * 1024,
     })
@@ -141,6 +142,7 @@ describe('session export compression config', () => {
         coldBlankProbeMaxBytes: 1024,
         fileViewMaxBytes: 512 * 1024,
         historyRangeMaxPages: 16,
+        historyRangeMaxBytes: 2 * 1024 * 1024,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -150,6 +152,7 @@ describe('session export compression config', () => {
         coldBlankProbeMaxBytes: 1024,
         fileViewMaxBytes: 512 * 1024,
         historyRangeMaxPages: 16,
+        historyRangeMaxBytes: 2 * 1024 * 1024,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -167,6 +170,7 @@ describe('cold blank probe config', () => {
         coldBlankProbeMaxBytes: 0,
         fileViewMaxBytes: 512 * 1024,
         historyRangeMaxPages: 16,
+        historyRangeMaxBytes: 2 * 1024 * 1024,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -176,6 +180,7 @@ describe('cold blank probe config', () => {
         coldBlankProbeMaxBytes: 2048,
         fileViewMaxBytes: 512 * 1024,
         historyRangeMaxPages: 16,
+        historyRangeMaxBytes: 2 * 1024 * 1024,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -197,10 +202,15 @@ describe('event queue config', () => {
 })
 
 describe('history range config', () => {
-  it('requires a positive integer page cap', () => {
+  it('requires a positive integer page cap and a byte budget including zero', () => {
     expect(ApiProxyService.Config({ historyRangeMaxPages: 3 })).toMatchObject({ historyRangeMaxPages: 3 })
     for (const value of [0, -1, 1.5]) {
       expect(() => ApiProxyService.Config({ historyRangeMaxPages: value })).toThrow()
+    }
+    // Zero is a real budget: every read serves its first page and stops.
+    expect(ApiProxyService.Config({ historyRangeMaxBytes: 0 })).toMatchObject({ historyRangeMaxBytes: 0 })
+    for (const value of [-1, 1.5]) {
+      expect(() => ApiProxyService.Config({ historyRangeMaxBytes: value })).toThrow()
     }
   })
 })

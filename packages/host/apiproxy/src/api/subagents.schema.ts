@@ -5,7 +5,8 @@ import type { MessageId } from '@shres-code/shres-code-llm/brand'
 import type { RequestPayload, ResponseValue } from './rpc-map.ts'
 import type { Wire } from './rpc.schema.ts'
 import {
-  contentBlockSchema, historyEntrySchema, sessionIdSchema, sessionProjectionsBlockSchema,
+  contentBlockSchema, HISTORY_MAX_MESSAGES_PER_PAGE, historyEntrySchema, sessionIdSchema,
+  sessionProjectionsBlockSchema,
 } from './sessions.schema.ts'
 import type { SubagentListEntry } from './subagents.ts'
 
@@ -52,7 +53,7 @@ export const subagentHistoryRequestSchema = z.object({
   mode: z.union([z.literal('one-shot'), z.literal('continuable')]),
   beforeSeq: z.number().int().nonnegative().optional(),
   toSeq: z.number().int().nonnegative().optional(),
-  maxMessages: z.number().int().positive().optional(),
+  maxMessages: z.number().int().positive().max(HISTORY_MAX_MESSAGES_PER_PAGE).optional(),
 }) satisfies z.ZodType<Wire<RequestPayload<'subagent.history'>>>
 
 /** subagent.history response value. */
