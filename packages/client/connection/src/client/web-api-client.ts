@@ -10,14 +10,63 @@ import type { ClientTransportHooks, TransportFetch } from './transport.ts'
 type SocketItem<F> = { kind: 'frame'; envelope: RpcRequest<F> } | { kind: 'end' }
 type Parser<F> = { parse(value: unknown): F }
 
-/** Lines applied from one read before the renderer is allowed to paint. */
-const STREAM_LINES_PER_TURN = 32
+/**
+ * Elapsed milliseconds before a fetch-stream reader returns to the event loop.
+ * Counts time the consumer spends while the generator is suspended at `yield`.
+ * A scheduling heuristic, not a deployment setting.
+ */
+const STREAM_SLICE_BUDGET_MS = 8
+
+interface PaintScheduler {
+  yield?: () => Promise<void>
+  postTask?: (
+    callback: () => void,
+    options?: { priority?: 'user-blocking' | 'user-visible' | 'background' },
+  ) => Promise<void>
+}
+
+/** True when the page is in the background. Node and non-DOM callers are visible. */
+function documentIsHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden
+}
+
+/**
+ * Return to the event loop on a MessageChannel macrotask. Chromium does not
+ * apply the background timer floor to this task.
+ */
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel()
+    channel.port1.onmessage = () => {
+      channel.port1.close()
+      channel.port2.close()
+      resolve()
+    }
+    channel.port2.postMessage(null)
+  })
+}
+
+/**
+ * Paint yield for a visible document: `scheduler.yield`, then `postTask` at
+ * `user-visible`, then a MessageChannel macrotask.
+ */
+function yieldForPaint(): Promise<void> {
+  const scheduler = (globalThis as { scheduler?: PaintScheduler }).scheduler
+  if (scheduler !== undefined && typeof scheduler.yield === 'function') return scheduler.yield()
+  if (scheduler !== undefined && typeof scheduler.postTask === 'function') {
+    return scheduler.postTask(() => {}, { priority: 'user-visible' })
+  }
+  return yieldMacrotask()
+}
 
 /**
  * Browser platform subclass: unary/respond use fetch; mux/host use downlink-only
  * WebSockets. A shell transport routes every fetch through its carrier and, when
  * present at all, replaces the WebSocket downlinks with newline-delimited
- * streaming response bodies on the same paths.
+ * streaming response bodies on the same paths. The reader returns to the event
+ * loop after `STREAM_SLICE_BUDGET_MS` of elapsed time. A visible document
+ * yields for paint. A hidden document yields through a MessageChannel macrotask
+ * so a queued backlog cannot hold the renderer task queue.
  */
 export class WebApiClient extends AbstractApiClient {
   private readonly fetchCarrier: TransportFetch
@@ -56,7 +105,9 @@ export class WebApiClient extends AbstractApiClient {
   /**
    * Read one downlink as a newline-delimited streaming response body: each line
    * is a `ServerRequest` envelope carrying one frame. Body end is stream loss,
-   * exactly like a WebSocket close.
+   * exactly like a WebSocket close. Malformed lines are dropped. The slice
+   * clock spans queued chunks and resets only after a yield. A visible document
+   * yields for paint; a hidden document yields through a MessageChannel macrotask.
    */
   private async *readFetchStream<F extends MuxFrame | HostFrame>(
     carrier: TransportFetch,
@@ -80,12 +131,12 @@ export class WebApiClient extends AbstractApiClient {
     const abort = (): void => { void reader.cancel().catch(() => {}) }
     signal.addEventListener('abort', abort, { once: true })
     try {
+      let sliceStart = performance.now()
       while (true) {
         const { done, value } = await reader.read()
         if (done) return
         buffer += decoder.decode(value, { stream: true })
         let start = 0
-        let applied = 0
         let newline = buffer.indexOf('\n', start)
         while (newline >= 0) {
           const line = buffer.slice(start, newline)
@@ -99,15 +150,12 @@ export class WebApiClient extends AbstractApiClient {
             frame = frameSchema.parse(full.payload)
           } catch (error) {
             console.error(`[client-connection] dropping malformed stream frame on ${path}:`, error)
+            sliceStart = await this.yieldSlice(sliceStart)
             continue
           }
           this.onEnvelope(full)
           yield { rpcId: full.rpcId, payload: frame }
-          applied += 1
-          if (applied >= STREAM_LINES_PER_TURN) {
-            applied = 0
-            await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
-          }
+          sliceStart = await this.yieldSlice(sliceStart)
         }
         buffer = start === 0 ? buffer : buffer.slice(start)
       }
@@ -115,6 +163,21 @@ export class WebApiClient extends AbstractApiClient {
       signal.removeEventListener('abort', abort)
       abort()
     }
+  }
+
+  /**
+   * Return to the event loop once the slice budget has elapsed. The budget
+   * includes time spent suspended at `yield`. A hidden document uses a
+   * MessageChannel macrotask; a visible document uses a paint yield. The
+   * clock resets only after a yield.
+   * @param sliceStart - `performance.now()` when this slice began.
+   * @returns the start of the next slice, or `sliceStart` when the budget remains.
+   */
+  private async yieldSlice(sliceStart: number): Promise<number> {
+    if (performance.now() - sliceStart < STREAM_SLICE_BUDGET_MS) return sliceStart
+    if (documentIsHidden()) await yieldMacrotask()
+    else await yieldForPaint()
+    return performance.now()
   }
 
   private async *readWebSocket<F extends MuxFrame | HostFrame>(

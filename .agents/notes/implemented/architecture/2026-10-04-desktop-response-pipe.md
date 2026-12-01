@@ -12,7 +12,7 @@ The shell keeps reading the response pipe while a slow body has unread bytes. Ea
 
 The upstream API event queues have separate configurable frame and serialized-byte limits; overflow ends the affected stream and releases its listeners so reconnect can rebuild it. The [long-chat performance decision](2026-11-08-desktop-long-chat-performance.md) owns those producer limits.
 
-The composer shell compares the fields its takeover selectors read and skips a render when only chat text changed. Rows still subscribe to their own nodes. The trajectory builder stages node updates and builds its snapshot on read, so a hidden Trajectory tab does not walk the loaded window. Nested `tool/code-dispatch` updates publish on the animation frame. The fetch-stream reader copies the unread tail once per read and yields to the event loop after 32 lines.
+The composer shell compares the fields its takeover selectors read and skips a render when only chat text changed. Rows still subscribe to their own nodes. The trajectory builder stages node updates and builds its snapshot on read, so a hidden Trajectory tab does not walk the loaded window. Nested `tool/code-dispatch` updates publish on the animation frame. The fetch-stream reader copies the unread tail once per read and yields for paint on the budget in [desktop NDJSON yield](2026-12-01-desktop-ndjson-yield.md).
 
 ## Alternatives considered
 

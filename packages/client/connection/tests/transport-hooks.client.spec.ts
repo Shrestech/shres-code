@@ -9,7 +9,7 @@ import { readClientTransport, type ClientTransportHooks } from '../src/client/tr
 import { createWebConnectionRpc } from '../src/client/rpc.ts'
 import { WebApiClient } from '../src/client/web-api-client.ts'
 import { apply, type ConnectionHandle } from '../src/client/index.ts'
-import type { MuxFrame, RpcMessage, RpcRequest } from '../src/client/api.ts'
+import type { HostFrame, MuxFrame, RpcMessage, RpcRequest } from '../src/client/api.ts'
 
 /** Expose protected members for transport-routing assertions. */
 class ProbeClient extends WebApiClient {
@@ -19,6 +19,9 @@ class ProbeClient extends WebApiClient {
   }
   mux(signal: AbortSignal, onOpen?: () => void): AsyncIterable<RpcRequest<MuxFrame>> {
     return this.openMux({}, signal, onOpen)
+  }
+  hostDownlink(signal: AbortSignal): AsyncIterable<RpcRequest<HostFrame>> {
+    return this.openHost({}, signal)
   }
   protected override onEnvelope(message: RpcMessage): void {
     this.envelopes.push(message)
@@ -62,13 +65,15 @@ describe('WebApiClient transport routing', () => {
   })
 
   it('reads the mux downlink as newline-delimited frames, dropping malformed lines', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     const opened: boolean[] = []
     const frame = { type: 'session/subscribed', sessionId: 's1', lastSeq: 0 } as unknown as MuxFrame
     const line = (rpcId: string, payload: unknown): string => JSON.stringify({ type: 'server-request', rpcId, method: 'events.mux', payload })
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const encoder = new TextEncoder()
-        controller.enqueue(encoder.encode(`${line('r1', frame)}\nnot-json\n`))
+        controller.enqueue(encoder.encode(line('r1', frame)))
+        controller.enqueue(encoder.encode('\n\nnot-json\n'))
         controller.close()
       },
     })
@@ -80,6 +85,79 @@ describe('WebApiClient transport routing', () => {
     expect(yielded).toEqual([{ rpcId: 'r1', payload: frame }])
     expect(opened).toEqual([true])
     expect(client.envelopes).toHaveLength(1)
+    expect(errors).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads the host downlink through the fetch carrier', async () => {
+    const line = JSON.stringify({
+      type: 'server-request',
+      rpcId: 'h0',
+      method: 'events.host',
+      payload: { type: 'host/remote-event', event: 'commands/change', args: [0] },
+    })
+    const client = new ProbeClient({ fetch: async () => new Response(`${line}\n`, { status: 200 }) })
+    const frames: RpcRequest<HostFrame>[] = []
+    for await (const envelope of client.hostDownlink(new AbortController().signal)) frames.push(envelope)
+    expect(frames.map(frame => frame.rpcId)).toEqual(['h0'])
+  })
+
+  it('fails a non-OK downlink and a body-less response before reading', async () => {
+    const denied = new ProbeClient({
+      fetch: async () => new Response('nope', { status: 503 }),
+    })
+    await expect(denied.mux(new AbortController().signal)[Symbol.asyncIterator]().next())
+      .rejects.toThrow('transport failure for event stream /api/events.mux: HTTP 503')
+    const empty = new ProbeClient({
+      fetch: async () => ({ ok: true, status: 200, body: null }) as Response,
+    })
+    await expect(empty.mux(new AbortController().signal)[Symbol.asyncIterator]().next())
+      .rejects.toThrow('transport failure for event stream /api/events.mux: HTTP 200')
+  })
+
+  it('omits an already-aborted signal from the fetch and reads the body', async () => {
+    const abort = new AbortController()
+    abort.abort()
+    let init: RequestInit | undefined
+    const line = JSON.stringify({
+      type: 'server-request',
+      rpcId: 'r0',
+      method: 'events.mux',
+      payload: { type: 'session/subscribed', sessionId: 's1', lastSeq: 0 },
+    })
+    const client = new ProbeClient({
+      fetch: async (_input, next) => {
+        init = next
+        return new Response(`${line}\n`, { status: 200 })
+      },
+    })
+    const frames: RpcRequest<MuxFrame>[] = []
+    for await (const envelope of client.mux(abort.signal)) frames.push(envelope)
+    expect(init?.signal).toBeUndefined()
+    expect(frames).toHaveLength(1)
+  })
+
+  it('cancels the reader when the signal aborts and swallows a cancel rejection', async () => {
+    const encoder = new TextEncoder()
+    const line = JSON.stringify({
+      type: 'server-request',
+      rpcId: 'r0',
+      method: 'events.mux',
+      payload: { type: 'session/subscribed', sessionId: 's1', lastSeq: 0 },
+    })
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`${line}\n`))
+      },
+      cancel() {
+        throw new Error('cancel failed')
+      },
+    })
+    const client = new ProbeClient({ fetch: async () => new Response(body, { status: 200 }) })
+    const abort = new AbortController()
+    const iterator = client.mux(abort.signal)[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { rpcId: 'r0' } })
+    abort.abort()
+    await expect(iterator.next()).resolves.toMatchObject({ done: true })
   })
 
   it('constructs without hooks on the default global fetch path', () => {
