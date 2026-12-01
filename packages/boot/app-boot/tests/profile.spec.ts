@@ -442,6 +442,85 @@ describe('healProfilesModuleFallback launch record', () => {
     expect(lstatSync(join(fallback, 'shres-app')).isSymbolicLink()).toBe(true)
   })
 
+  it('re-walks when a dependency that resolved to nothing becomes installed', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    const modules = join(anchor, '..', 'node_modules')
+    const fallback = join(home, 'profiles', 'node_modules')
+    const declared = JSON.parse(readFileSync(anchor, 'utf8')) as { dependencies: Record<string, string> }
+    declared.dependencies['late-dep'] = '0.0.0'
+    writeFileSync(anchor, JSON.stringify(declared))
+    const fixed = new Date('2003-03-03T00:00:00Z')
+    utimesSync(anchor, fixed, fixed)
+    const stamp = healOnce(anchor, home)
+    expect(existsSync(join(fallback, 'late-dep'))).toBe(false)
+    // The declaration and every recorded manifest stay put: only the
+    // resolution of that one edge changes.
+    mkdirSync(join(modules, 'late-dep'), { recursive: true })
+    writeFileSync(join(modules, 'late-dep', 'package.json'), JSON.stringify({ name: 'late-dep', version: '0.0.0' }))
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(true)
+    expect(readlinkSync(join(fallback, 'late-dep'))).toContain('late-dep')
+  })
+
+  it('re-walks when a nearer node_modules directory starts answering a dependency', () => {
+    const root = tmp()
+    const appDir = join(root, 'app')
+    mkdirSync(join(appDir, 'node_modules'), { recursive: true })
+    const hoisted = join(root, 'node_modules', 'deep-dep')
+    mkdirSync(hoisted, { recursive: true })
+    writeFileSync(join(hoisted, 'package.json'), JSON.stringify({ name: 'deep-dep', version: '0.0.0' }))
+    writeFileSync(join(appDir, 'package.json'), JSON.stringify({ name: 'shres-app', dependencies: { 'deep-dep': '0.0.0' } }))
+    const anchor = join(appDir, 'package.json')
+    const home = tmp()
+    const stamp = healOnce(anchor, home)
+    expect(readlinkSync(join(home, 'profiles', 'node_modules', 'deep-dep'))).toBe(hoisted)
+    // A nearer copy answers the same declaration without touching it.
+    const nearer = join(appDir, 'node_modules', 'deep-dep')
+    mkdirSync(nearer, { recursive: true })
+    writeFileSync(join(nearer, 'package.json'), JSON.stringify({ name: 'deep-dep', version: '0.0.0' }))
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(true)
+    expect(readlinkSync(join(home, 'profiles', 'node_modules', 'deep-dep'))).toBe(nearer)
+  })
+
+  it('re-walks when a package is replaced at the same path with the same manifest bytes', () => {
+    const anchor = stageInstallation({ 'bundle-a': { patch: '[]\n' } })
+    const modules = join(anchor, '..', 'node_modules')
+    const fixed = new Date('2004-04-04T00:00:00Z')
+    utimesSync(join(modules, 'bundle-a', 'package.json'), fixed, fixed)
+    const home = tmp()
+    const stamp = healOnce(anchor, home)
+    // A store re-link keeps the path and the manifest bytes and rewrites the
+    // entry: only the inode separates the two installations.
+    const replacement = tmp()
+    writeFileSync(join(replacement, 'package.json'), readFileSync(join(modules, 'bundle-a', 'package.json')))
+    utimesSync(join(replacement, 'package.json'), fixed, fixed)
+    rmSync(join(modules, 'bundle-a'), { recursive: true })
+    symlinkSync(replacement, join(modules, 'bundle-a'), 'junction')
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(true)
+  })
+
+  it('re-links a deleted entry and fails loud when an entry became a real directory', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    healOnce(anchor, home)
+    const fallback = join(home, 'profiles', 'node_modules')
+    unlinkSync(join(fallback, 'shres-app'))
+    healProfilesModuleFallback(anchor, home)
+    expect(lstatSync(join(fallback, 'shres-app')).isSymbolicLink()).toBe(true)
+
+    rmSync(join(fallback, 'shres-app'))
+    mkdirSync(join(fallback, 'shres-app'), { recursive: true })
+    expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow('is not a symlink')
+  })
+
+  it('fails loud when the installation anchor is gone', () => {
+    const home = tmp()
+    expect(() => { healProfilesModuleFallback(join(tmp(), 'package.json'), home) }).toThrow('is missing or unreadable')
+  })
+
   it('ignores a missing, unreadable, or malformed record and rewrites it', () => {
     const anchor = stageInstallation({})
     const home = tmp()
@@ -452,10 +531,14 @@ describe('healProfilesModuleFallback launch record', () => {
       '5',
       JSON.stringify({ anchor: 5, manifests: [], links: [] }),
       JSON.stringify({ anchor: '/a', version: 5, manifests: [], links: [] }),
-      JSON.stringify({ anchor: '/a', manifests: {}, links: [] }),
-      JSON.stringify({ anchor: '/a', manifests: [{ path: 'p', mtimeMs: 'x', size: 1 }], links: [] }),
-      JSON.stringify({ anchor: '/a', manifests: [], links: {} }),
-      JSON.stringify({ anchor: '/a', manifests: [], links: [{ name: 5, target: 't' }] }),
+      JSON.stringify({ anchor: '/a', manifests: {}, dependencies: [], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [{ path: 'p', ino: 1, mtimeMs: 'x', size: 1 }], dependencies: [], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: {}, links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [{ name: 'n' }], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [{ base: 'b', name: 'n', target: 5 }], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [], links: {} }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [], links: [{ name: 5, target: 't' }] }),
     ]
     for (const content of malformed) {
       writeFileSync(stamp, content)
@@ -464,8 +547,8 @@ describe('healProfilesModuleFallback launch record', () => {
       expect(rewritten(stamp), content).toBe(true)
     }
     // A record without a version is still a record: only its anchor,
-    // manifests, and links decide.
-    writeFileSync(stamp, JSON.stringify({ anchor, manifests: [], links: [] }))
+    // manifests, dependencies, and links decide.
+    writeFileSync(stamp, JSON.stringify({ anchor, manifests: [], dependencies: [], links: [] }))
     utimesSync(stamp, RECORDED_AT, RECORDED_AT)
     healProfilesModuleFallback(anchor, home)
     expect(rewritten(stamp)).toBe(false)

@@ -28,7 +28,7 @@
 
 import { createRequire } from 'node:module'
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -264,14 +264,36 @@ function ensureSymlink(link: string, target: string): void {
   }
 }
 
-/** One manifest the fallback walk read, with the file identity it read it at. */
+/**
+ * One manifest the fallback walk read, with the file identity it read it at.
+ * The inode distinguishes a package replaced at the same path — a store
+ * re-link writes a new entry — from the file the record was taken of.
+ */
 interface FallbackManifest {
-  /** Absolute path of the package.json. */
+  /** Absolute path of the package.json, as resolved through any node_modules link. */
   readonly path: string
+  /** Inode of the file the path resolved to. */
+  readonly ino: number
   /** Modification time in milliseconds at read time. */
   readonly mtimeMs: number
   /** Size in bytes at read time. */
   readonly size: number
+}
+
+/**
+ * One dependency declaration the walk resolved from a manifest it read, or
+ * failed to resolve. The resolution itself is part of what the walk computed:
+ * a package that becomes installed later, or that a nearer node_modules
+ * directory starts answering, changes the closure without touching any
+ * recorded manifest.
+ */
+interface FallbackDependency {
+  /** Absolute path of the manifest declaring the dependency. */
+  readonly base: string
+  /** Declared package name. */
+  readonly name: string
+  /** Resolved package directory; absent when the declaration resolved to nothing. */
+  readonly target?: string
 }
 
 /** One link the fallback walk installed, with the real directory it points at. */
@@ -289,6 +311,7 @@ interface FallbackStamp {
   /** Version of the anchored manifest, which survives manifests whose mtimes an archive restored. */
   readonly version?: string
   readonly manifests: readonly FallbackManifest[]
+  readonly dependencies: readonly FallbackDependency[]
   readonly links: readonly FallbackLink[]
 }
 
@@ -296,7 +319,7 @@ interface FallbackStamp {
 function fileIdentity(path: string): FallbackManifest | undefined {
   try {
     const stat = statSync(path)
-    return { path, mtimeMs: stat.mtimeMs, size: stat.size }
+    return { path, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size }
   } catch {
     // The manifest vanished between launches: the recorded walk no longer
     // describes the installation and the caller re-walks.
@@ -323,7 +346,15 @@ function isFallbackLink(value: unknown): value is FallbackLink {
 function isFallbackManifest(value: unknown): value is FallbackManifest {
   if (typeof value !== 'object' || value === null) return false
   const manifest = value as Record<string, unknown>
-  return typeof manifest.path === 'string' && typeof manifest.mtimeMs === 'number' && typeof manifest.size === 'number'
+  return typeof manifest.path === 'string' && typeof manifest.ino === 'number'
+    && typeof manifest.mtimeMs === 'number' && typeof manifest.size === 'number'
+}
+
+function isFallbackDependency(value: unknown): value is FallbackDependency {
+  if (typeof value !== 'object' || value === null) return false
+  const dependency = value as Record<string, unknown>
+  return typeof dependency.base === 'string' && typeof dependency.name === 'string'
+    && (dependency.target === undefined || typeof dependency.target === 'string')
 }
 
 /**
@@ -342,11 +373,12 @@ function readFallbackStamp(path: string): FallbackStamp | undefined {
   }
   if (typeof parsed !== 'object' || parsed === null) return undefined
   const record = parsed as Record<string, unknown>
-  const { anchor, version, manifests, links } = record
+  const { anchor, version, manifests, dependencies, links } = record
   if (typeof anchor !== 'string' || (version !== undefined && typeof version !== 'string')) return undefined
   if (!Array.isArray(manifests) || !manifests.every(isFallbackManifest)) return undefined
+  if (!Array.isArray(dependencies) || !dependencies.every(isFallbackDependency)) return undefined
   if (!Array.isArray(links) || !links.every(isFallbackLink)) return undefined
-  return { anchor, ...version === undefined ? {} : { version }, manifests, links }
+  return { anchor, ...version === undefined ? {} : { version }, manifests, dependencies, links }
 }
 
 /**
@@ -359,13 +391,21 @@ function readFallbackStamp(path: string): FallbackStamp | undefined {
 function writeFallbackStamp(path: string, stamp: FallbackStamp): void {
   const temporary = `${path}.${String(process.pid)}.tmp`
   writeFileSync(temporary, JSON.stringify(stamp))
-  renameSync(temporary, path)
+  try {
+    renameSync(temporary, path)
+  } catch (error) {
+    // A failed replacement leaves no partial file beside the record.
+    rmSync(temporary, { force: true })
+    throw error
+  }
 }
 
 /**
  * Whether the recorded walk still describes the installation: same anchor and
- * version, every manifest at the identity it was read at, and every link
- * pointing where it was installed. Any difference costs one full walk.
+ * version, every manifest at the identity it was read at, every dependency
+ * edge resolving exactly as it did (including the ones that resolved to
+ * nothing), and every link pointing where it was installed. Any difference
+ * costs one full walk.
  */
 function stampDescribes(
   stamp: FallbackStamp,
@@ -376,30 +416,42 @@ function stampDescribes(
   if (stamp.anchor !== installAnchor || stamp.version !== appManifest.version) return false
   for (const recorded of stamp.manifests) {
     const current = fileIdentity(recorded.path)
-    if (current === undefined || current.mtimeMs !== recorded.mtimeMs || current.size !== recorded.size) return false
+    if (current === undefined || current.ino !== recorded.ino
+      || current.mtimeMs !== recorded.mtimeMs || current.size !== recorded.size) return false
+  }
+  // One require per declaring manifest: creating one per edge costs more than
+  // the resolution it performs.
+  const resolvers = new Map<string, NodeJS.Require>()
+  for (const recorded of stamp.dependencies) {
+    let anchorRequire = resolvers.get(recorded.base)
+    if (anchorRequire === undefined) resolvers.set(recorded.base, anchorRequire = createRequire(recorded.base))
+    if (resolvePackageFrom(anchorRequire, recorded.name) !== recorded.target) return false
   }
   return stamp.links.every(link => linkTarget(join(modulesDir, link.name)) === link.target)
 }
 
 /**
  * Walk the installation's resolvable dependency closure from the app manifest,
- * recording every manifest it reads and every link it installs.
+ * recording every manifest it reads, every dependency edge it resolves, and
+ * every link it installs.
  * @param modulesDir - the flat fallback directory the links belong to.
  * @param installAnchor - absolute path of the shres app's package.json.
+ * @param anchored - the anchor manifest's identity, taken before it was read.
  * @param appManifest - the parsed anchor manifest.
  * @returns the completed walk's identity.
  */
 function walkDependencyClosure(
   modulesDir: string,
   installAnchor: string,
+  anchored: FallbackManifest,
   appManifest: ProfileManifest,
 ): FallbackStamp {
-  const manifests: FallbackManifest[] = []
+  const manifests: FallbackManifest[] = [anchored]
+  const dependencies: FallbackDependency[] = []
   const record = (path: string): void => {
     const stat = statSync(path)
-    manifests.push({ path, mtimeMs: stat.mtimeMs, size: stat.size })
+    manifests.push({ path, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size })
   }
-  record(installAnchor)
   const links = new Map<string, string>()
   /* v8 ignore next -- a real app manifest always declares its name */
   if (appManifest.name !== undefined) links.set(appManifest.name, dirname(installAnchor))
@@ -415,7 +467,10 @@ function walkDependencyClosure(
       if (links.has(dep)) continue
       const dir = packageDirFromAnchor(next.anchor, dep)
       // A declared-but-uninstalled dependency cannot be a loader-visible
-      // plugin; skip it rather than fail the whole boot.
+      // plugin; skip it rather than fail the whole boot. The edge is recorded
+      // either way: the reuse check re-resolves it, so a package that becomes
+      // installed later still invalidates the record.
+      dependencies.push({ base: next.anchor, name: dep, ...dir === undefined ? {} : { target: dir } })
       if (dir === undefined) continue
       links.set(dep, dir)
       const manifestPath = join(dir, 'package.json')
@@ -432,6 +487,7 @@ function walkDependencyClosure(
     anchor: installAnchor,
     ...appManifest.version === undefined ? {} : { version: appManifest.version },
     manifests,
+    dependencies,
     links: [...links].map(([name, target]) => ({ name, target })),
   }
 }
@@ -464,11 +520,19 @@ function walkDependencyClosure(
 export function healProfilesModuleFallback(installAnchor: string, home: string = resolveShresHome()): void {
   const modulesDir = join(home, PROFILES_DIR, 'node_modules')
   mkdirSync(modulesDir, { recursive: true })
+  // The identity is taken before the read. A manifest replaced in between
+  // leaves the record describing the bytes this walk actually read, so the
+  // next launch re-walks instead of trusting a record built from content it
+  // never parsed.
+  const anchored = fileIdentity(installAnchor)
+  if (anchored === undefined) {
+    throw new Error(`shres: the module fallback anchor ${installAnchor} is missing or unreadable`)
+  }
   const appManifest = JSON.parse(readFileSync(installAnchor, 'utf8')) as ProfileManifest
   const stampPath = join(modulesDir, FALLBACK_STAMP_FILENAME)
   const stamp = readFallbackStamp(stampPath)
   if (stamp !== undefined && stampDescribes(stamp, modulesDir, installAnchor, appManifest)) return
-  const completed = walkDependencyClosure(modulesDir, installAnchor, appManifest)
+  const completed = walkDependencyClosure(modulesDir, installAnchor, anchored, appManifest)
   try {
     writeFallbackStamp(stampPath, completed)
   } catch {
@@ -545,9 +609,20 @@ function normalizeShippedProfile(name: string, dir: string, manifest: ProfileMan
  * `existsSync` follows the symlinks pnpm's isolated layout uses.
  */
 function packageDirFromAnchor(anchor: string, packageName: string): string | undefined {
+  return resolvePackageFrom(createRequire(anchor), packageName)
+}
+
+/**
+ * Resolve a package directory through an anchor's already-created require, so
+ * a caller checking many declarations from one manifest creates one require.
+ * @param anchorRequire - require created from the declaring manifest.
+ * @param packageName - declared package name.
+ * @returns the resolved package directory, or undefined when nothing answers.
+ */
+function resolvePackageFrom(anchorRequire: NodeJS.Require, packageName: string): string | undefined {
   // resolve.paths returns null only for builtins, which no bundle name is.
   /* v8 ignore next */
-  for (const searchPath of createRequire(anchor).resolve.paths(packageName) ?? []) {
+  for (const searchPath of anchorRequire.resolve.paths(packageName) ?? []) {
     const candidate = join(searchPath, packageName)
     if (existsSync(join(candidate, 'package.json'))) return candidate
   }
