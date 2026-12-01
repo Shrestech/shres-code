@@ -3,10 +3,9 @@
  * Unassigned Sessions trail under Ungrouped; only the selected blank Session
  * remains visible.
  */
-import {
-  indexSubagentDescendants, type PendingInteractionStatus, type SessionId, type SessionListState,
-  type SessionSearchResultItem, type SessionSummary, type SubagentDescendantSummary,
-  type WorkspaceId, type WorkspaceView,
+import type {
+  PendingInteractionStatus, SessionId, SessionListState, SessionSearchResultItem, SessionSummary,
+  WorkspaceId, WorkspaceView,
 } from '@shres-code/shres-code-client-runtime/client'
 
 /** Group key for Sessions outside every Workspace. */
@@ -184,9 +183,16 @@ export function sameSearchList(previous: SessionListState, next: SessionListStat
   return true
 }
 
-const displayNodes = new Map<SessionId, SessionNode>()
-
-function sameDisplayNode(left: SessionNode, right: SessionNode): boolean {
+/**
+ * Whether two row nodes show the same fields.
+ * The list hook's equality keeps the previous node when this returns true.
+ * @param left - the node last rendered, or undefined when the summary was absent.
+ * @param right - the node just selected, or undefined when the summary is absent.
+ * @returns true when a row can keep its previous node.
+ */
+export function sameSessionNode(left: SessionNode | undefined, right: SessionNode | undefined): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
   return left.title === right.title
     && left.blank === right.blank
     && left.running === right.running
@@ -197,14 +203,13 @@ function sameDisplayNode(left: SessionNode, right: SessionNode): boolean {
 }
 
 /**
- * Identity-stable row display for one summary.
- * A projection that does not change the row's visible fields returns the previous node.
+ * Row display for one summary.
  * @param summary - the list row, or undefined when the id has left the list.
  * @returns the display node, or undefined when the summary is absent.
  */
 export function sessionDisplayNode(summary: SessionSummary | undefined): SessionNode | undefined {
   if (summary === undefined) return undefined
-  const next: SessionNode = {
+  return {
     id: summary.id,
     title: sessionTitle(summary),
     blank: summary.blank,
@@ -214,10 +219,6 @@ export function sessionDisplayNode(summary: SessionSummary | undefined): Session
     updatedAt: summary.updatedAt,
     ...(summary.pendingInteraction === undefined ? {} : { pendingInteraction: summary.pendingInteraction }),
   }
-  const previous = displayNodes.get(summary.id)
-  if (previous !== undefined && sameDisplayNode(previous, next)) return previous
-  displayNodes.set(summary.id, next)
-  return next
 }
 
 /** Build one group without projecting session lineage into presentation. */
@@ -301,26 +302,20 @@ function groupByWorkspace(
   return groups
 }
 
-/** True when the session itself or a subagent descendant is in-flight or waiting. */
-function sessionIsLive(
-  summary: SessionSummary,
-  descendants: ReadonlyMap<SessionId, SubagentDescendantSummary>,
-): boolean {
+/** True when the session itself is in-flight or waiting, or the list reports a running descendant. */
+function sessionIsLive(summary: SessionSummary): boolean {
   return summary.running
     || summary.pendingInteraction !== undefined
-    || (descendants.get(summary.id)?.runningCount ?? 0) > 0
+    || (summary.runningDescendantCount ?? 0) > 0
 }
 
-function sessionNode(
-  s: SessionSummary,
-  descendants: ReadonlyMap<SessionId, SubagentDescendantSummary>,
-): SessionNode {
+function sessionNode(s: SessionSummary): SessionNode {
   return {
     id: s.id,
     title: sessionTitle(s),
     blank: s.blank,
     running: s.running,
-    runningSubagentCount: descendants.get(s.id)?.runningCount ?? 0,
+    runningSubagentCount: s.runningDescendantCount ?? 0,
     completed: s.completed === true,
     updatedAt: s.updatedAt,
     ...(s.pendingInteraction === undefined ? {} : { pendingInteraction: s.pendingInteraction }),
@@ -349,7 +344,6 @@ export function deriveGroups(
 ): GroupNode[] {
   const archived = new Set(archivedSessionIds)
   const expandedGroups = new Set(view.expandedGroups)
-  const descendants = indexSubagentDescendants(list.byId)
   const currentGroup = list.current === undefined
     ? undefined
     : (workspaces.find(w => w.sessionIds.includes(list.current as SessionId))?.workspaceId as string | undefined)
@@ -366,7 +360,7 @@ export function deriveGroups(
       sessionCount: g.sessions.length,
       expanded,
       containsCurrent: g.key === currentGroup,
-      sessions: expanded ? g.sessions.map(session => sessionNode(session, descendants)) : [],
+      sessions: expanded ? g.sessions.map(session => sessionNode(session)) : [],
     })
   }
   return groups
@@ -386,7 +380,6 @@ export function deriveFlat(
   archivedSessionIds: readonly SessionId[],
 ): SessionNode[] {
   const archived = new Set(archivedSessionIds)
-  const descendants = indexSubagentDescendants(list.byId)
   const rows: SessionSummary[] = []
   for (const id of list.ids) {
     const s = list.byId[id]
@@ -394,7 +387,7 @@ export function deriveFlat(
     rows.push(s)
   }
   rows.sort(byRecency)
-  return rows.map(session => sessionNode(session, descendants))
+  return rows.map(session => sessionNode(session))
 }
 
 /**
@@ -412,7 +405,6 @@ export function derivePinned(
   pinnedSessionIds: readonly string[],
 ): SessionNode[] {
   const archived = new Set(archivedSessionIds)
-  const descendants = indexSubagentDescendants(list.byId)
   const included = new Set<string>()
   const rows: SessionNode[] = []
   for (const key of pinnedSessionIds) {
@@ -420,7 +412,7 @@ export function derivePinned(
     const summary = list.byId[key as SessionId]
     if (summary === undefined || !sessionVisible(summary, list.current, archived)) continue
     included.add(key)
-    rows.push(sessionNode(summary, descendants))
+    rows.push(sessionNode(summary))
   }
   return rows
 }
@@ -442,16 +434,15 @@ export function deriveRunning(
 ): SessionNode[] {
   const archived = new Set(archivedSessionIds)
   const pinned = new Set(pinnedSessionIds)
-  const descendants = indexSubagentDescendants(list.byId)
   const rows: SessionSummary[] = []
   for (const id of list.ids) {
     const summary = list.byId[id]
     if (summary === undefined || pinned.has(id) || !sessionVisible(summary, list.current, archived)) continue
-    if (!sessionIsLive(summary, descendants)) continue
+    if (!sessionIsLive(summary)) continue
     rows.push(summary)
   }
   rows.sort(byRecency)
-  return rows.map(session => sessionNode(session, descendants))
+  return rows.map(session => sessionNode(session))
 }
 
 /** Relative-time bucket of a session row's trailing label. */
@@ -486,7 +477,6 @@ export function deriveSearchResults(
   const q = query.trim().toLowerCase()
   if (q === '') return { items: [], hasMore: false }
   const archived = new Set(archivedSessionIds)
-  const descendants = indexSubagentDescendants(list.byId)
 
   const workspaceBySession = new Map<SessionId, string>()
   for (const workspace of workspaces) {
@@ -537,7 +527,7 @@ export function deriveSearchResults(
         title: sessionTitle(summary),
         workspace: labelOf(summary),
         running: summary.running,
-        runningSubagentCount: descendants.get(summary.id)?.runningCount ?? 0,
+        runningSubagentCount: summary.runningDescendantCount ?? 0,
         ...(summary.pendingInteraction === undefined
           ? {}
           : { pendingInteraction: summary.pendingInteraction }),

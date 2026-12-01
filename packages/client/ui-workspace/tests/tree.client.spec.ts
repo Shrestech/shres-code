@@ -10,7 +10,7 @@ import type {
 } from '@shres-code/shres-code-client-runtime/client'
 import {
   deriveFlat, deriveGroups, derivePinned, deriveRunning, deriveSearchResults, workspaceLabel, relativeTime,
-  sameBrowserStructure, sameSearchList, sessionDisplayNode,
+  sameBrowserStructure, sameSearchList, sameSessionNode, sessionDisplayNode,
   UNGROUPED_KEY, UNGROUPED_LABEL,
 } from '../src/client/tree.ts'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
@@ -116,14 +116,14 @@ describe('deriveGroups', () => {
   })
 
   it('hides subagent-origin sessions without hiding ordinary forks', () => {
-    const parent = summary('parent', 1)
+    const parent = { ...summary('parent', 1), runningDescendantCount: 2 }
     const subagent = {
       ...summary('subagent', 3), parentId: parent.id, origin: 'subagent' as const, running: true,
     }
     const grandchild = {
       ...summary('grandchild', 4), parentId: subagent.id, origin: 'subagent' as const, running: true,
     }
-    const fork = { ...summary('fork', 2), parentId: subagent.id }
+    const fork = { ...summary('fork', 2), parentId: subagent.id, runningDescendantCount: 1 }
     const forkChild = {
       ...summary('fork-child', 5), parentId: fork.id, origin: 'subagent' as const, running: true,
     }
@@ -400,7 +400,7 @@ describe('deriveSearchResults', () => {
 
 describe('derivePinned and deriveRunning', () => {
   it('lists live sessions newest-first and omits pinned, archived, and subagent-origin rows', () => {
-    const parent = summary('parent', 4)
+    const parent = { ...summary('parent', 4), runningDescendantCount: 1 }
     const live = { ...summary('live', 3), running: true }
     const waiting = { ...summary('waiting', 5), pendingInteraction: 'question' as const }
     const pinnedLive = { ...summary('pinned-live', 6), running: true }
@@ -529,15 +529,27 @@ describe('browser list stability', () => {
     expect(sameBrowserStructure(previous, { ...titled, byId: {} })).toBe(false)
 
     const node = sessionDisplayNode(base)
-    expect(sessionDisplayNode({ ...base, projectionValues: { 'test/row': { mark: 'x' } } })).toBe(node)
+    const projectedNode = sessionDisplayNode({ ...base, projectionValues: { 'test/row': { mark: 'x' } } })
+    expect(sameSessionNode(node, projectedNode)).toBe(true)
+    expect(sameSessionNode(node, node)).toBe(true)
+    expect(sameSessionNode(undefined, undefined)).toBe(true)
+    expect(sameSessionNode(node, undefined)).toBe(false)
+    expect(sameSessionNode(undefined, node)).toBe(false)
     expect(sessionDisplayNode(undefined)).toBeUndefined()
     const renamed = sessionDisplayNode({ ...base, displayTitle: 'Renamed' })
-    expect(renamed).not.toBe(node)
+    expect(sameSessionNode(node, renamed)).toBe(false)
     expect(renamed?.title).toBe('Renamed')
     const pending = sessionDisplayNode({ ...base, displayTitle: 'Renamed', pendingInteraction: 'question' })
     expect(pending?.pendingInteraction).toBe('question')
-    expect(sessionDisplayNode({ ...base, displayTitle: 'Renamed', pendingInteraction: 'question' })).toBe(pending)
+    expect(sameSessionNode(pending, sessionDisplayNode({
+      ...base, displayTitle: 'Renamed', pendingInteraction: 'question',
+    }))).toBe(true)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, blank: true }))).toBe(false)
     expect(sessionDisplayNode({ ...base, blank: true })?.title).toBe('New Session')
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, running: true }))).toBe(false)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, runningDescendantCount: 2 }))).toBe(false)
     expect(sessionDisplayNode({ ...base, runningDescendantCount: 2 })?.runningSubagentCount).toBe(2)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, completed: true }))).toBe(false)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, updatedAt: base.updatedAt + 1 }))).toBe(false)
   })
 })

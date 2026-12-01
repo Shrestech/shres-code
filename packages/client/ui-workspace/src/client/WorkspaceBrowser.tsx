@@ -22,7 +22,7 @@ import type { WorkspaceBrowserProps } from './contract/slots.ts'
 import type { SessionNode, SessionOrderBy } from './tree.ts'
 import {
   deriveFlat, deriveGroups, derivePinned, deriveRunning, deriveSearchResults,
-  sameBrowserStructure, sameSearchList, sessionDisplayNode, UNGROUPED_KEY,
+  sameBrowserStructure, sameSearchList, sameSessionNode, sessionDisplayNode, UNGROUPED_KEY,
 } from './tree.ts'
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './rows/Rows.tsx'
 import type { RowDragProps } from './rows/Rows.tsx'
@@ -253,23 +253,6 @@ type SessionTreeProps = Pick<
   onPin: (sessionId: SessionNode['id']) => void
 }
 
-/**
- * Keep the last list whose structure (or search titles) still matches.
- * A title or projection storm then does not re-render the browser body.
- */
-function useStableSessions(
-  useSessions: WorkspaceBrowserProps['useSessions'],
-  same: (previous: SessionListState, next: SessionListState) => boolean,
-): SessionListState {
-  const cache = useRef<SessionListState | undefined>(undefined)
-  return useSessions((state) => {
-    const previous = cache.current
-    if (previous !== undefined && same(previous, state)) return previous
-    cache.current = state
-    return state
-  })
-}
-
 interface LiveSessionRowProps {
   id: SessionNode['id']
   useSessions: WorkspaceBrowserProps['useSessions']
@@ -306,7 +289,10 @@ function liveRowQuiet(previous: LiveSessionRowProps, next: LiveSessionRowProps):
 
 /** One session row. It subscribes to its own summary, so a title update does not render its siblings. */
 const LiveSessionRow = memo(function LiveSessionRow(props: LiveSessionRowProps) {
-  const live = props.useSessions(state => sessionDisplayNode(state.byId[props.id]))
+  const live = props.useSessions(
+    state => sessionDisplayNode(state.byId[props.id]),
+    sameSessionNode,
+  )
   return (
     <SessionNodeItem
       node={live ?? props.fallback}
@@ -395,7 +381,7 @@ function SessionTree({
   groupExpansion, setGroupExpanded,
   sessionOrderByAccount, sessionUpdatedAtByAccount, syncSessionOrderAccount, setSessionOrder, t,
 }: SessionTreeProps) {
-  const list = useStableSessions(useSessions, sameBrowserStructure)
+  const list = useSessions(state => state, sameBrowserStructure)
   const current = list.current
   const [expandedSessionGroups, setExpandedSessionGroups] = useState<string[]>([])
   // Transient drag marker state; the selected mode owns the resulting order.
@@ -724,7 +710,7 @@ function FlatList({
   | 'setSessionOrder'
   | 't'
 >) {
-  const list = useStableSessions(useSessions, sameBrowserStructure)
+  const list = useSessions(state => state, sameBrowserStructure)
   const baseRows = useMemo(
     () => deriveFlat(list, archivedSessionIds),
     [list, archivedSessionIds],
@@ -867,7 +853,7 @@ function SearchResults({
   remote: RemoteSearchState
   resultLimit: number
 }) {
-  const list = useStableSessions(useSessions, sameSearchList)
+  const list = useSessions(state => state, sameSearchList)
   const currentRemote = remote.query === query
     ? remote
     : { query, status: 'loading' as const, items: [], hasMore: false }

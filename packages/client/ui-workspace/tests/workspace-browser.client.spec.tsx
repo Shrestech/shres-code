@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Context } from '@shres-code/cordis'
 import { bindSnapshotSelector } from '@shres-code/shres-code-client-web-react'
-import { createSnapshotStore } from '@shres-code/shres-code-client-runtime/client'
+import { createSnapshotStore, SessionRuntime } from '@shres-code/shres-code-client-runtime/client'
+import { FakeApiClient, fakeRemote, ok } from '../../runtime/tests/fake-api.client.ts'
 import type {
   SessionId, SessionListState, SessionSummary, WorkspaceId, WorkspaceListState, WorkspaceView,
 } from '@shres-code/shres-code-client-runtime/client'
@@ -1212,6 +1214,65 @@ describe('WorkspaceBrowser', () => {
     fireEvent.change(screen.getByPlaceholderText('Search sessions...'), { target: { value: 'needle' } })
     const row = screen.getByText('Needle A').closest('[role="treeitem"]') as HTMLElement
     expect(row.hasAttribute('draggable')).toBe(false)
+  })
+
+  it('shows the mounted fallback when the row summary has already left the subscription', () => {
+    const sessions = sessionState([summary('alpha-s', 1)])
+    const b = mount({
+      useSessions: ((selector: (state: SessionListState) => unknown) => {
+        const selected = selector(sessions)
+        if (selected !== null && typeof selected === 'object' && 'runningSubagentCount' in selected) {
+          return undefined
+        }
+        return selected
+      }) as WorkspaceBrowserProps['useSessions'],
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['alpha-s'])])),
+    })
+    act(() => { b.store.actions.setGroupExpanded('alpha', true) })
+    expect(screen.getByText('alpha-s')).toBeTruthy()
+  })
+
+  it('shows a projected title after one coalesced animation frame', async () => {
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.push(callback)
+      return frames.length
+    })
+    try {
+      const api = new FakeApiClient()
+      api.onList = () => Promise.resolve(ok({
+        items: [{ sessionId: sid('s0'), updatedAt: 1, running: false, blank: false }],
+      }) as never)
+      const svc = new SessionRuntime(new Context(), api, fakeRemote())
+      await svc.refresh()
+      await Promise.resolve()
+      const b = mount({
+        useSessions: bindSnapshotSelector(svc.list),
+        useWorkspaces: hook(workspaceState([workspace('alpha', ['s0'])])),
+      })
+      act(() => { b.store.actions.setGroupExpanded('alpha', true) })
+      expect(screen.getByText('s0')).toBeTruthy()
+      svc.handleMuxEnvelope({
+        rpcId: 'p1' as never,
+        payload: {
+          type: 'session/projection',
+          sessionId: sid('s0'),
+          key: 'title',
+          value: 'Renamed',
+          seq: 1,
+        } as never,
+      })
+      await Promise.resolve()
+      expect(screen.queryByText('Renamed')).toBeNull()
+      expect(frames.length).toBeGreaterThan(0)
+      act(() => {
+        for (const callback of frames) callback(0)
+      })
+      expect(screen.getByText('Renamed')).toBeTruthy()
+    } finally {
+      for (const callback of frames) callback(0)
+      vi.unstubAllGlobals()
+    }
   })
 
   it('updates a row title from the list store while the ids array stays put', () => {

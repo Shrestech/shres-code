@@ -2,7 +2,6 @@
 
 import { useEffect, useId, useMemo, useRef, useSyncExternalStore } from 'react'
 import clsx from 'clsx'
-import { indexSubagentDescendants } from '@shres-code/shres-code-client-runtime/client'
 import type { SessionId, SessionListState, SessionSummary } from '@shres-code/shres-code-client-runtime/client'
 import type {
   ConversationSessionHeaderSlotProps, ConversationSessionSlotProps,
@@ -79,13 +78,11 @@ export function ConversationSessionHeader({
   const composerPhase = useSession(s => s.composerPhase)
   const blank = useSession(s => s.blank)
   const hideChrome = blank && composerPhase === 'blank'
-  // Counted from the retained list mirror rather than the panel's subagent
-  // catalog: the trigger count must be current while the panel stays closed.
-  const runningDescendants = useSessions((state) => {
-    const summary = state.byId[sessionId]
-    if (summary?.runningDescendantCount !== undefined) return summary.runningDescendantCount
-    return indexSubagentDescendants(state.byId).get(sessionId)?.runningCount ?? 0
-  })
+  // The list store publishes this count, including zero. A summary built
+  // outside the store omits it; absence counts as zero.
+  const runningDescendants = useSessions(
+    state => state.byId[sessionId]?.runningDescendantCount ?? 0,
+  )
   const activityRunningId = useId()
   // Open state lives in the session's chat store so a view's reveal closes the popover.
   const activityOpen = useStore(s => s.activityOpen)

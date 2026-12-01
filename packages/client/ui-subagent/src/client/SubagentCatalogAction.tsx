@@ -25,11 +25,14 @@ interface CatalogView {
   summaries: SessionListState['byId']
 }
 
-/** Whether one row still carries the facts the catalog draws. */
+/** Whether one row still carries the fields the catalog draws. */
 function sameCatalogSummary(left: SessionSummary, right: SessionSummary): boolean {
   return left.running === right.running
     && left.parentId === right.parentId
     && left.origin === right.origin
+    && left.title === right.title
+    && left.displayTitle === right.displayTitle
+    && (left.runningDescendantCount ?? 0) === (right.runningDescendantCount ?? 0)
     && left.projectionValues?.subagentTiming === right.projectionValues?.subagentTiming
     && left.projectionValues?.tokenUsage === right.projectionValues?.tokenUsage
 }
@@ -59,8 +62,9 @@ function underCatalogRoot(
 }
 
 /**
- * Whether a list publication changes this session's catalog or a descendant row the menu draws.
- * Title and unrelated projection keys do not.
+ * Whether a list publication changes this session's catalog or a row the menu draws.
+ * The comparison covers title, display title, running, parent, origin, running descendant
+ * count, timing, and token usage. Other projection keys do not.
  * @param previous - the view last rendered.
  * @param next - the view the store just published.
  * @param root - the session whose catalog is open.
@@ -236,8 +240,6 @@ function formatExactDuration(ms: number, t: TranslateNS<typeof NS>): string {
       seconds: String(seconds).padStart(2, '0'),
     })
 }
-
-const NO_DESCENDANTS = { count: 0, runningCount: 0 } as const
 
 /** Collect distinct running seats from catalog labels and summary titles. */
 function runningSeatsOf(
@@ -515,14 +517,10 @@ function CatalogRows({
 export function SubagentCatalogAction({
   sessionId, useSessions, openChild, refresh, setCatalogOpen, t,
 }: SubagentCatalogActionProps) {
-  const catalogCache = useRef<CatalogView | undefined>(undefined)
-  const catalogView = useSessions((state) => {
-    const next: CatalogView = { catalogs: state.subagentsByParent, summaries: state.byId }
-    const previous = catalogCache.current
-    if (previous !== undefined && sameCatalogView(previous, next, sessionId)) return previous
-    catalogCache.current = next
-    return next
-  })
+  const catalogView = useSessions(
+    (state): CatalogView => ({ catalogs: state.subagentsByParent, summaries: state.byId }),
+    (previous, next) => sameCatalogView(previous, next, sessionId),
+  )
   const catalogs = catalogView.catalogs
   const summaries = catalogView.summaries
   const catalog = catalogs[sessionId]
@@ -535,29 +533,31 @@ export function SubagentCatalogAction({
   const setCatalogOpenRef = useRef(setCatalogOpen)
   setCatalogOpenRef.current = setCatalogOpen
   const healthy = catalog?.entries.filter(entry => entry.kind === 'child') ?? []
-  const descendants = useMemo(
-    () => indexSubagentDescendants(summaries).get(sessionId) ?? NO_DESCENDANTS,
+  const runningCount = summaries[sessionId]?.runningDescendantCount ?? 0
+  // The summary publishes the running total. The chip's subtree size still
+  // counts lineage here because that total is not a summary field.
+  const descendantTotal = useMemo(
+    () => indexSubagentDescendants(summaries).get(sessionId)?.count ?? 0,
     [sessionId, summaries],
   )
   // The catalog can arrive before the session-list baseline; never undercount
   // the already-visible direct rows during that short bootstrap window.
-  const descendantCount = Math.max(healthy.length, descendants.count)
+  const descendantCount = Math.max(healthy.length, descendantTotal)
   const totalCountKey = descendantCount === 1 ? 'count.total.one' : 'count.total.other'
-  const runningCountKey = descendants.runningCount === 1 ? 'count.running.one' : 'count.running.other'
+  const runningCountKey = runningCount === 1 ? 'count.running.one' : 'count.running.other'
   // A fully running subtree states its own size, so the total chip renders only
   // while it carries a number the running count does not.
-  const totalVisible = descendants.runningCount !== descendantCount
-    || descendants.runningCount === 0
-  const runningText = t(runningCountKey, { count: descendants.runningCount })
+  const totalVisible = runningCount !== descendantCount || runningCount === 0
+  const runningText = t(runningCountKey, { count: runningCount })
   const totalText = t(totalCountKey, { count: descendantCount })
   // The accessible name mirrors the visible chips (label-in-name): both phrases
   // while the total adds a number, the running phrase alone otherwise.
-  const triggerLabel = descendants.runningCount === 0
+  const triggerLabel = runningCount === 0
     ? totalText
     : totalVisible ? `${runningText}, ${totalText}` : runningText
   // Session summaries can announce membership before the descriptor-backed catalog catches up.
   // Keep that entry point visible through disabled loading rows; only catalog rows are navigable.
-  const summaryBackedLoading = descendants.count > 0
+  const summaryBackedLoading = descendantTotal > 0
     && (catalog === undefined || (catalog.state === 'ready' && catalog.entries.length === 0))
   const presentedCatalog: SubagentCatalogSnapshot | undefined = summaryBackedLoading
     ? {
@@ -628,10 +628,10 @@ export function SubagentCatalogAction({
   }, [open])
 
   useEffect(() => {
-    if (!open || descendants.runningCount === 0) return
+    if (!open || runningCount === 0) return
     const timer = setInterval(() => { setNow(Date.now()) }, 1_000)
     return () => { clearInterval(timer) }
-  }, [open, descendants.runningCount])
+  }, [open, runningCount])
 
   useEffect(() => () => {
     for (const parentSessionId of observedCatalogs.current) {
@@ -703,7 +703,7 @@ export function SubagentCatalogAction({
         }}
       >
         <span className={css.activitySlot}>
-          {descendants.runningCount > 0 && (
+          {runningCount > 0 && (
             runningSeats.length > 0
               ? runningSeats.map(seat => (
                 <HoppingRoo key={seat} size={12} seat={seat} />
@@ -711,7 +711,7 @@ export function SubagentCatalogAction({
               : <HoppingRoo size={12} />
           )}
         </span>
-        {descendants.runningCount > 0 && <span className={css.running}>{runningText}</span>}
+        {runningCount > 0 && <span className={css.running}>{runningText}</span>}
         {totalVisible && <span className={css.count}>{totalText}</span>}
         <IconChevronDownOutline14 className={open ? css.triggerOpen : undefined} />
       </button>
