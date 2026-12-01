@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest'
+
+declare module '@shres-code/shres-code-session-projection/types' {
+  interface SessionProjectionMap {
+    'test/row': { mark: string }
+  }
+}
 import type {
   SessionId, SessionListState, SessionSummary, WorkspaceId, WorkspaceView,
 } from '@shres-code/shres-code-client-runtime/client'
 import {
   deriveFlat, deriveGroups, derivePinned, deriveRunning, deriveSearchResults, workspaceLabel, relativeTime,
+  sameBrowserStructure, sameSearchList, sameSessionNode, sessionDisplayNode,
   UNGROUPED_KEY, UNGROUPED_LABEL,
 } from '../src/client/tree.ts'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
@@ -109,14 +116,14 @@ describe('deriveGroups', () => {
   })
 
   it('hides subagent-origin sessions without hiding ordinary forks', () => {
-    const parent = summary('parent', 1)
+    const parent = { ...summary('parent', 1), runningDescendantCount: 2 }
     const subagent = {
       ...summary('subagent', 3), parentId: parent.id, origin: 'subagent' as const, running: true,
     }
     const grandchild = {
       ...summary('grandchild', 4), parentId: subagent.id, origin: 'subagent' as const, running: true,
     }
-    const fork = { ...summary('fork', 2), parentId: subagent.id }
+    const fork = { ...summary('fork', 2), parentId: subagent.id, runningDescendantCount: 1 }
     const forkChild = {
       ...summary('fork-child', 5), parentId: fork.id, origin: 'subagent' as const, running: true,
     }
@@ -393,7 +400,7 @@ describe('deriveSearchResults', () => {
 
 describe('derivePinned and deriveRunning', () => {
   it('lists live sessions newest-first and omits pinned, archived, and subagent-origin rows', () => {
-    const parent = summary('parent', 4)
+    const parent = { ...summary('parent', 4), runningDescendantCount: 1 }
     const live = { ...summary('live', 3), running: true }
     const waiting = { ...summary('waiting', 5), pendingInteraction: 'question' as const }
     const pinnedLive = { ...summary('pinned-live', 6), running: true }
@@ -490,5 +497,59 @@ describe('relativeTime', () => {
     expect(relativeTime(now - 2 * 86_400_000, now)).toEqual({ unit: 'days', n: 2 })
     expect(relativeTime(now - 60 * 86_400_000, now)).toEqual({ unit: 'months', n: 2 })
     expect(relativeTime(0, now)).toEqual({ unit: 'years', n: 1 })
+  })
+})
+
+describe('browser list stability', () => {
+  it('keeps structure when only a title or projection changes and replaces the row node when the title does', () => {
+    const base = summary('s', 1)
+    const previous = list(base)
+    const titled = list({ ...base, displayTitle: 'Renamed', title: 'Renamed' })
+    const projected = list({
+      ...base,
+      projectionValues: { 'test/row': { mark: 'Renamed' } },
+    })
+    const shared = summary('shared', 4)
+    const sharedList = list(shared)
+    expect(sameBrowserStructure(sharedList, { ...sharedList, byId: { [shared.id]: shared } })).toBe(true)
+    expect(sameSearchList(sharedList, { ...sharedList, byId: { [shared.id]: shared } })).toBe(true)
+    expect(sameSearchList(previous, list(summary('s', 1), summary('t', 2)))).toBe(false)
+    expect(sameBrowserStructure(previous, previous)).toBe(true)
+    expect(sameBrowserStructure(previous, titled)).toBe(true)
+    expect(sameBrowserStructure(previous, projected)).toBe(true)
+    expect(sameSearchList(previous, projected)).toBe(true)
+    expect(sameSearchList(previous, titled)).toBe(false)
+    expect(sameBrowserStructure(previous, list(summary('other', 1)))).toBe(false)
+    expect(sameBrowserStructure(previous, { ...previous, phase: 'pending' })).toBe(false)
+    expect(sameBrowserStructure(previous, { ...previous, current: sid('s') })).toBe(false)
+    expect(sameBrowserStructure(previous, list(summary('s', 1), summary('t', 2)))).toBe(false)
+    expect(sameBrowserStructure(list(summary('a', 1), summary('b', 2)), list(summary('b', 2), summary('a', 1)))).toBe(false)
+    expect(sameBrowserStructure(previous, list({ ...base, running: true }))).toBe(false)
+    expect(sameBrowserStructure(previous, list({ ...base, cwd: '/tmp' }))).toBe(false)
+    expect(sameBrowserStructure(previous, { ...titled, byId: {} })).toBe(false)
+
+    const node = sessionDisplayNode(base)
+    const projectedNode = sessionDisplayNode({ ...base, projectionValues: { 'test/row': { mark: 'x' } } })
+    expect(sameSessionNode(node, projectedNode)).toBe(true)
+    expect(sameSessionNode(node, node)).toBe(true)
+    expect(sameSessionNode(undefined, undefined)).toBe(true)
+    expect(sameSessionNode(node, undefined)).toBe(false)
+    expect(sameSessionNode(undefined, node)).toBe(false)
+    expect(sessionDisplayNode(undefined)).toBeUndefined()
+    const renamed = sessionDisplayNode({ ...base, displayTitle: 'Renamed' })
+    expect(sameSessionNode(node, renamed)).toBe(false)
+    expect(renamed?.title).toBe('Renamed')
+    const pending = sessionDisplayNode({ ...base, displayTitle: 'Renamed', pendingInteraction: 'question' })
+    expect(pending?.pendingInteraction).toBe('question')
+    expect(sameSessionNode(pending, sessionDisplayNode({
+      ...base, displayTitle: 'Renamed', pendingInteraction: 'question',
+    }))).toBe(true)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, blank: true }))).toBe(false)
+    expect(sessionDisplayNode({ ...base, blank: true })?.title).toBe('New Session')
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, running: true }))).toBe(false)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, runningDescendantCount: 2 }))).toBe(false)
+    expect(sessionDisplayNode({ ...base, runningDescendantCount: 2 })?.runningSubagentCount).toBe(2)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, completed: true }))).toBe(false)
+    expect(sameSessionNode(node, sessionDisplayNode({ ...base, updatedAt: base.updatedAt + 1 }))).toBe(false)
   })
 })

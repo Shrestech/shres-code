@@ -32,4 +32,4 @@ Every field a session row carries now participates in row identity, so a surface
 
 ## Related
 
-The same e2e covers [the catalog-invalidation fix](2026-08-10-slash-catalog-follows-preset-switch.md), which is what makes the menu follow either switch once the switch itself lands.
+The same e2e covers [the catalog-invalidation fix](2026-08-10-slash-catalog-follows-preset-switch.md), which is what makes the menu follow either switch once the switch itself lands. The [session-list projection decision](../architecture/2026-12-01-session-list-projection.md) keeps this entry cache, including the `agentPreset` comparison, and still treats `projectionValues` reference identity as the republish signal.

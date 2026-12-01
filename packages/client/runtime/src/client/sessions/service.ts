@@ -33,7 +33,10 @@ import { createScope, scopeOf as scopeTagOf } from '../agents/scope.ts'
 import type { ConversationRuntime } from './conversation-assembler.ts'
 import { SessionManager } from './manager.ts'
 import type { SessionRemotes } from './remotes.ts'
-import type { SessionListPhase, SessionSearchResultItem, SubagentCatalogSnapshot } from './manager.ts'
+import type { SessionListPhase, SessionListSnapshot, SessionSearchResultItem, SubagentCatalogSnapshot } from './manager.ts'
+import type { SessionListEntry } from './lineage.ts'
+import { indexSubagentDescendants } from './subagent-lineage.ts'
+import type { SubagentDescendantSummary } from './subagent-lineage.ts'
 import type { PendingInteractionStatus } from './pending.ts'
 import { SessionProvideChannel } from './provide.ts'
 import type { Session } from './session.ts'
@@ -70,6 +73,14 @@ export interface SessionSummary {
   updatedAt: number
   /** Current host-computed projection values retained by the object layer. */
   projectionValues?: Readonly<Partial<SessionProjectionMap>>
+  /**
+   * Running descendants reached through uninterrupted subagent-origin lineage.
+   * The list store sets this on every published summary, including zero.
+   * A summary built outside the store may omit it; readers treat absence as zero.
+   * Recomputed only when running, parent, or origin changes, so a title or
+   * projection update does not mint a new summary for ancestors.
+   */
+  runningDescendantCount?: number
 }
 
 /**
@@ -175,6 +186,76 @@ function displayTitleOf(title: string | undefined, cwd: string | undefined, id: 
   return id
 }
 
+/** One list-store summary from a manager row. Descendant counts are applied later. */
+function summaryFromEntry(entry: SessionListEntry): SessionSummary {
+  return {
+    id: entry.sessionId,
+    displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
+    running: entry.running,
+    ...(entry.completed ? { completed: true } : {}),
+    blank: entry.blank,
+    updatedAt: entry.updatedAt,
+    ...(entry.pendingInteraction === undefined ? {} : { pendingInteraction: entry.pendingInteraction }),
+    ...(entry.projectionValues === undefined ? {} : { projectionValues: entry.projectionValues }),
+    ...(entry.title !== undefined ? { title: entry.title } : {}),
+    ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
+    ...(entry.parentSessionId !== undefined ? { parentId: entry.parentSessionId } : {}),
+    ...(entry.origin !== undefined ? { origin: entry.origin } : {}),
+    ...(entry.agentPreset !== undefined ? { agentPreset: entry.agentPreset } : {}),
+  }
+}
+
+/** Whether two summaries carry the same list fields, including projection identity. */
+function sameSummary(left: SessionSummary, right: SessionSummary): boolean {
+  return left.displayTitle === right.displayTitle
+    && left.title === right.title
+    && left.cwd === right.cwd
+    && left.agentPreset === right.agentPreset
+    && left.parentId === right.parentId
+    && left.origin === right.origin
+    && left.running === right.running
+    && left.pendingInteraction === right.pendingInteraction
+    && left.completed === right.completed
+    && left.blank === right.blank
+    && left.updatedAt === right.updatedAt
+    && left.projectionValues === right.projectionValues
+    && (left.runningDescendantCount ?? 0) === (right.runningDescendantCount ?? 0)
+}
+
+/** Whether every id still points at the same summary object. */
+function sameSummaryRecord(
+  previous: Readonly<Record<SessionId, SessionSummary>>,
+  next: Readonly<Record<SessionId, SessionSummary>>,
+): boolean {
+  const previousIds = Object.keys(previous)
+  const nextIds = Object.keys(next)
+  if (previousIds.length !== nextIds.length) return false
+  for (const id of nextIds) {
+    if (previous[id as SessionId] !== next[id as SessionId]) return false
+  }
+  return true
+}
+
+/**
+ * Whether running, parent, or origin changed since the last publication.
+ * Those are the inputs of the descendant index.
+ */
+function lineageChanged(
+  byId: Readonly<Record<SessionId, SessionSummary>>,
+  published: ReadonlyMap<SessionId, SessionSummary>,
+): boolean {
+  const ids = Object.keys(byId)
+  if (ids.length !== published.size) return true
+  for (const id of ids as SessionId[]) {
+    const previous = published.get(id)
+    const next = byId[id]
+    if (previous === undefined || next === undefined) return true
+    if (previous.running !== next.running || previous.parentId !== next.parentId
+      || previous.origin !== next.origin) return true
+  }
+  return false
+}
+
 /**
  * Increment a trailing fork number while preserving its half-width or
  * full-width parentheses; an unnumbered title starts with ` (1)`.
@@ -268,6 +349,14 @@ export class SessionRuntime implements ISessions {
   private watched: SessionId | undefined
   /** Removed-while-staged sessions whose teardown waits for the stage to move away. */
   private readonly deferredRemovals = new Set<SessionId>()
+  /** Last manager snapshot applied to the list store. A repeat notification is a no-op. */
+  private lastProjected: SessionListSnapshot | undefined
+  /** Published summary per id. The next projection reuses one when every list field matches. */
+  private readonly publishedSummaries = new Map<SessionId, SessionSummary>()
+  /** Host-list id order last stored. Reused while the sequence is unchanged. */
+  private publishedIds: SessionId[] = []
+  /** Descendant index from the last running/parent/origin graph. */
+  private descendantCounts: ReadonlyMap<SessionId, SubagentDescendantSummary> = new Map()
 
   /**
    * @param ctx - client root context (scope fibers mount under it).
@@ -657,35 +746,20 @@ export class SessionRuntime implements ISessions {
     return current === id || ids.includes(id)
   }
 
-  /** Project the manager's list snapshot into the store (title derivation is display-only). */
+  /**
+   * Project the manager snapshot into the list store.
+   * Each summary and the ids array keep their identities while the fields
+   * list readers compare stay equal. An unchanged projection does not call
+   * `list.set`. Title derivation stays display-only.
+   */
   private projectList(): void {
+    const snap = this.manager.getListSnapshot()
+    if (snap === this.lastProjected) return
     const {
       items, current, phase, subagentsByParent, jobsBySession, currentAddress,
-    } = this.manager.getListSnapshot()
-    const ids: SessionId[] = []
+    } = snap
     const byId: Record<SessionId, SessionSummary> = {}
-    for (const entry of items) {
-      ids.push(entry.sessionId)
-      byId[entry.sessionId] = {
-        id: entry.sessionId,
-        displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
-        running: entry.running,
-        ...(entry.completed ? { completed: true } : {}),
-        blank: entry.blank,
-        updatedAt: entry.updatedAt,
-        ...(entry.pendingInteraction === undefined
-          ? {}
-          : { pendingInteraction: entry.pendingInteraction }),
-        ...(entry.projectionValues === undefined
-          ? {}
-          : { projectionValues: entry.projectionValues }),
-        ...(entry.title !== undefined ? { title: entry.title } : {}),
-        ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
-        ...(entry.parentSessionId !== undefined ? { parentId: entry.parentSessionId } : {}),
-        ...(entry.origin !== undefined ? { origin: entry.origin } : {}),
-        ...(entry.agentPreset !== undefined ? { agentPreset: entry.agentPreset } : {}),
-      }
-    }
+    for (const entry of items) byId[entry.sessionId] = summaryFromEntry(entry)
     if (current !== undefined && currentAddress !== undefined) {
       const seen = new Set<SessionId>()
       let address: SubagentAddress | undefined = currentAddress
@@ -715,6 +789,25 @@ export class SessionRuntime implements ISessions {
         address = this.manager.navigationAddress(address.parentSessionId)
       }
     }
+    if (lineageChanged(byId, this.publishedSummaries)) {
+      this.descendantCounts = indexSubagentDescendants(byId)
+    }
+    for (const [id, summary] of Object.entries(byId) as [SessionId, SessionSummary][]) {
+      const count = this.descendantCounts.get(id)?.runningCount ?? 0
+      const counted = { ...summary, runningDescendantCount: count }
+      const previous = this.publishedSummaries.get(id)
+      byId[id] = previous !== undefined && sameSummary(previous, counted) ? previous : counted
+    }
+    let idsSame = items.length === this.publishedIds.length
+    if (idsSame) {
+      for (let index = 0; index < items.length; index++) {
+        if (items[index]?.sessionId !== this.publishedIds[index]) {
+          idsSame = false
+          break
+        }
+      }
+    }
+    const ids = idsSame ? this.publishedIds : items.map(entry => entry.sessionId)
     const persisted = this.selection.getSnapshot().sessionId
     // No current (cleared, or masked gap) wipes the persisted cell — a reload
     // stays on empty; the in-memory selection still resurfaces a masked id.
@@ -730,6 +823,22 @@ export class SessionRuntime implements ISessions {
         ...(currentAddress === undefined ? {} : { subagentAddress: currentAddress }),
       })
     }
+    this.publishedIds = ids
+    this.lastProjected = snap
+    for (const id of this.publishedSummaries.keys()) {
+      if (byId[id] === undefined) this.publishedSummaries.delete(id)
+    }
+    for (const [id, summary] of Object.entries(byId) as [SessionId, SessionSummary][]) {
+      this.publishedSummaries.set(id, summary)
+    }
+    const previous = this.list.getSnapshot()
+    if (ids === previous.ids
+      && previous.current === current
+      && previous.phase === phase
+      && previous.subagentsByParent === subagentsByParent
+      && previous.jobsBySession === jobsBySession
+      && previous.currentAddress === currentAddress
+      && sameSummaryRecord(previous.byId, byId)) return
     this.list.set({ ids, byId, current, phase, subagentsByParent, jobsBySession, currentAddress })
     this.pruneScopes()
   }

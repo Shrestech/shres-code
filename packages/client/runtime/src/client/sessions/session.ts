@@ -332,9 +332,10 @@ export class Session implements SessionFace {
   /**
    * Rename: contract session.rename 1:1. On success settle the 'title'
    * projection cell from the response's `{title, seq}` under the store's
-   * higher-seq-wins rule (the push frame arriving later is a no-op replay),
-   * so the list row and any useProjection('title') reader update without
-   * waiting for the mux frame.
+   * higher-seq-wins rule (the push frame arriving later is a no-op replay).
+   * `useProjection('title')` readers see that cell in this turn. The session
+   * list publishes the row on the next animation frame, or on a microtask
+   * when the document is hidden or animation frames are absent.
    * @param title - raw title text (the host normalizes acceptance).
    * @returns the rename result (normalized accepted title + title event seq).
    */

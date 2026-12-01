@@ -1,15 +1,20 @@
 // @vitest-environment jsdom
+import { Context } from '@shres-code/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { bindSnapshotSelector } from '@shres-code/shres-code-client-web-react'
+import { SessionRuntime } from '@shres-code/shres-code-client-runtime/client'
+import { FakeApiClient, fakeRemote, ok } from '../../runtime/tests/fake-api.client.ts'
 import { makeTranslate } from '@shres-code/shres-code-client-test-runtime'
 import type {
   SessionId, SessionListState, SessionSummary, SubagentCatalogSnapshot,
 } from '@shres-code/shres-code-client-runtime/client'
 import {
-  SubagentCatalogAction, type SubagentCatalogActionProps,
+  sameCatalogView, SubagentCatalogAction, type SubagentCatalogActionProps,
 } from '../src/client/SubagentCatalogAction.tsx'
 import { SubagentReadOnlyComposer } from '../src/client/SubagentReadOnlyComposer.tsx'
 import { en } from '../src/client/locales.ts'
+import type {} from '@shres-code/shres-code-subagent/client'
 
 afterEach(() => {
   cleanup()
@@ -87,6 +92,17 @@ function summary(id: SessionId, updatedAt: number): SessionSummary {
   }
 }
 
+/** The list store publishes the running total on the catalog owner. */
+function withRunningCount(
+  count: number,
+  summaries: Readonly<Record<SessionId, SessionSummary>>,
+): Record<SessionId, SessionSummary> {
+  return {
+    ...summaries,
+    [PARENT]: { ...summary(PARENT, 0), runningDescendantCount: count },
+  }
+}
+
 describe('SubagentCatalogAction', () => {
   it('hops a colored product mark for a running named seat', () => {
     const input = props({
@@ -97,7 +113,7 @@ describe('SubagentCatalogAction', () => {
           activity: 'running', hasChildren: false,
         },
       ],
-    }, {}, {
+    }, {}, withRunningCount(1, {
       [CHILD]: {
         ...summary(CHILD, Date.now()),
         parentId: PARENT,
@@ -106,7 +122,7 @@ describe('SubagentCatalogAction', () => {
         title: 'Aegis: design the API',
         displayTitle: 'Aegis: design the API',
       },
-    })
+    }))
     render(<SubagentCatalogAction {...input} />)
     const trigger = screen.getByRole('button', { name: '1 subagent running' })
     expect(trigger.querySelector('[data-hopping-roo="aegis"]')).not.toBeNull()
@@ -133,15 +149,15 @@ describe('SubagentCatalogAction', () => {
         origin: 'subagent',
       },
     }
-    const view = render(<SubagentCatalogAction {...props(catalog(), {}, summaries)} />)
+    const view = render(<SubagentCatalogAction {...props(catalog(), {}, withRunningCount(1, summaries))} />)
 
     const trigger = screen.getByRole('button', { name: '1 subagent running, 3 subagents' })
     expect(trigger.querySelector('[data-state="ongoing"]')).not.toBeNull()
 
-    view.rerender(<SubagentCatalogAction {...props(catalog(), {}, {
+    view.rerender(<SubagentCatalogAction {...props(catalog(), {}, withRunningCount(0, {
       ...summaries,
       [GRANDCHILD]: { ...summaries[GRANDCHILD]!, running: false },
-    })} />)
+    }))} />)
     expect(screen.getByRole('button', { name: '3 subagents' })
       .querySelector('[data-state="ongoing"]')).toBeNull()
   })
@@ -196,14 +212,14 @@ describe('SubagentCatalogAction', () => {
       },
     })
 
-    const running = props(catalog({ entries: entries('running') }), {}, only(true))
+    const running = props(catalog({ entries: entries('running') }), {}, withRunningCount(1, only(true)))
     const runningTranslate = vi.fn(running.t)
     const view = render(<SubagentCatalogAction {...running} t={runningTranslate} />)
     expect(runningTranslate).toHaveBeenCalledWith('count.running.one', { count: 1 })
     view.unmount()
 
     // One idle descendant: the running key has no subject, so the total states it.
-    const idle = props(catalog({ entries: entries('inactive') }), {}, only(false))
+    const idle = props(catalog({ entries: entries('inactive') }), {}, withRunningCount(0, only(false)))
     const idleTranslate = vi.fn(idle.t)
     render(<SubagentCatalogAction {...idle} t={idleTranslate} />)
     expect(idleTranslate).toHaveBeenCalledWith('count.total.one', { count: 1 })
@@ -211,10 +227,10 @@ describe('SubagentCatalogAction', () => {
 
   it('states the running count beside the total while part of the subtree runs', () => {
     const second = 'child-2' as SessionId
-    render(<SubagentCatalogAction {...props(catalog(), {}, {
+    render(<SubagentCatalogAction {...props(catalog(), {}, withRunningCount(1, {
       [CHILD]: { ...summary(CHILD, 1), parentId: PARENT, origin: 'subagent', running: true },
       [second]: { ...summary(second, 1), parentId: PARENT, origin: 'subagent' },
-    })} />)
+    }))} />)
 
     const trigger = screen.getByRole('button', { name: '1 subagent running, 2 subagents' })
     expect(within(trigger).getByText('1 subagent running')).toBeTruthy()
@@ -223,10 +239,10 @@ describe('SubagentCatalogAction', () => {
 
   it('states a fully running subtree once', () => {
     const second = 'child-2' as SessionId
-    render(<SubagentCatalogAction {...props(catalog(), {}, {
+    render(<SubagentCatalogAction {...props(catalog(), {}, withRunningCount(2, {
       [CHILD]: { ...summary(CHILD, 1), parentId: PARENT, origin: 'subagent', running: true },
       [second]: { ...summary(second, 1), parentId: PARENT, origin: 'subagent', running: true },
-    })} />)
+    }))} />)
 
     const trigger = screen.getByRole('button', { name: '2 subagents running' })
     expect(within(trigger).getByText('2 subagents running')).toBeTruthy()
@@ -380,7 +396,7 @@ describe('SubagentCatalogAction', () => {
         },
       }]
     })) as Record<SessionId, SessionSummary>
-    const input = props(catalog({ entries }), {}, summaries)
+    const input = props(catalog({ entries }), {}, withRunningCount(1, summaries))
     render(<SubagentCatalogAction {...input} />)
     const trigger = screen.getByRole('button', { name: '1 subagent running, 9 subagents' })
     expect(within(trigger).getByText('9 subagents')).toBeTruthy()
@@ -567,7 +583,8 @@ describe('SubagentCatalogAction', () => {
         ...summary(second, 1), parentId: PARENT, origin: 'subagent' as const, running: true,
       },
     }
-    const absent = props(undefined, {}, summaries)
+    const counted = withRunningCount(1, summaries)
+    const absent = props(undefined, {}, counted)
     const view = render(<SubagentCatalogAction {...absent} />)
 
     const trigger = screen.getByRole('button', { name: '1 subagent running, 2 subagents' })
@@ -577,7 +594,7 @@ describe('SubagentCatalogAction', () => {
     expect(screen.getAllByRole('treeitem', { name: 'Loading subagents' })).toHaveLength(2)
     expect(absent.openChild).not.toHaveBeenCalled()
 
-    const staleEmpty = props(catalog({ entries: [] }), {}, summaries)
+    const staleEmpty = props(catalog({ entries: [] }), {}, counted)
     view.rerender(<SubagentCatalogAction {...staleEmpty} />)
     expect(screen.getByRole('button', { name: '1 subagent running, 2 subagents' })).toBeTruthy()
     expect(screen.getAllByRole('treeitem', { name: 'Loading subagents' })).toHaveLength(2)
@@ -633,6 +650,167 @@ describe('SubagentCatalogAction', () => {
     expect(screen.queryByRole('button')).toBeNull()
     expect(empty.setCatalogOpen).toHaveBeenCalledWith(PARENT, false)
     expect(empty.setCatalogOpen).toHaveBeenCalledWith(CHILD, false)
+  })
+})
+
+describe('catalog projection publication', () => {
+  it('shows a projected title after one coalesced animation frame', async () => {
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.push(callback)
+      return frames.length
+    })
+    try {
+      const api = new FakeApiClient()
+      api.onList = () => Promise.resolve(ok({
+        items: [
+          { sessionId: PARENT, updatedAt: 1, running: false, blank: false },
+          {
+            sessionId: CHILD, updatedAt: 2, running: true, blank: false,
+            parentSessionId: PARENT, origin: 'subagent',
+          },
+        ],
+      }) as never)
+      api.onSubagentList = () => Promise.resolve(ok({
+        entries: [{
+          kind: 'child', id: CHILD, mode: 'continuable', label: 'worker',
+          activity: 'running', hasChildren: false,
+        }],
+        parentAvailable: true,
+      }) as never)
+      const svc = new SessionRuntime(new Context(), api, fakeRemote())
+      await svc.refresh()
+      await svc.refreshSubagents(PARENT)
+      await Promise.resolve()
+      await Promise.resolve()
+      const input = {
+        sessionId: PARENT,
+        useSessions: bindSnapshotSelector(svc.list),
+        openChild: vi.fn(),
+        refresh: vi.fn(),
+        setCatalogOpen: vi.fn(),
+        t,
+      } as unknown as SubagentCatalogActionProps
+      render(<SubagentCatalogAction {...input} />)
+      fireEvent.click(screen.getByRole('button', { name: '1 subagent running' }))
+      expect(screen.queryByText(/Renamed/)).toBeNull()
+      svc.handleMuxEnvelope({
+        rpcId: 'p1' as never,
+        payload: {
+          type: 'session/projection',
+          sessionId: CHILD,
+          key: 'title',
+          value: 'Renamed',
+          seq: 1,
+        } as never,
+      })
+      await Promise.resolve()
+      expect(screen.queryByText(/Renamed/)).toBeNull()
+      expect(frames.length).toBeGreaterThan(0)
+      act(() => {
+        for (const callback of frames) callback(0)
+      })
+      expect(screen.getByText(/Renamed/)).toBeTruthy()
+    } finally {
+      for (const callback of frames) callback(0)
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('sameCatalogView', () => {
+  const root = PARENT
+  const child = summary(CHILD, 1)
+  const catalogs = { [PARENT]: catalog() }
+  const view = (summaries: SessionListState['byId']) => ({ catalogs, summaries })
+
+  it('notices a descendant title, token, or catalog replacement and ignores an unrelated row', () => {
+    const base = view({ [CHILD]: { ...child, origin: 'subagent', parentId: PARENT, running: true } })
+    const copy = view({
+      [CHILD]: { ...base.summaries[CHILD]! },
+    })
+    expect(sameCatalogView(base, base, root)).toBe(true)
+    expect(sameCatalogView(base, copy, root)).toBe(true)
+    expect(sameCatalogView(base, {
+      catalogs: { [PARENT]: catalog({ state: 'loading' }) },
+      summaries: base.summaries,
+    }, root)).toBe(false)
+    const titled = view({
+      [CHILD]: { ...base.summaries[CHILD]!, displayTitle: 'renamed', title: 'renamed' },
+    })
+    expect(sameCatalogView(base, titled, root)).toBe(false)
+    const displayOnly = view({
+      [CHILD]: { ...base.summaries[CHILD]!, displayTitle: 'renamed' },
+    })
+    expect(sameCatalogView(base, displayOnly, root)).toBe(false)
+    const counted = view({
+      [CHILD]: { ...base.summaries[CHILD]!, runningDescendantCount: 2 },
+    })
+    expect(sameCatalogView(base, counted, root)).toBe(false)
+    const moved = view({
+      [CHILD]: { ...base.summaries[CHILD]!, parentId: 'other' as SessionId },
+    })
+    expect(sameCatalogView(base, moved, root)).toBe(false)
+    const clearedOrigin = { ...base.summaries[CHILD]! }
+    delete clearedOrigin.origin
+    const reorigin = view({ [CHILD]: clearedOrigin })
+    expect(sameCatalogView(base, reorigin, root)).toBe(false)
+    const timed = view({
+      [CHILD]: {
+        ...base.summaries[CHILD]!,
+        projectionValues: { subagentTiming: { settledMs: 1 } },
+      },
+    })
+    expect(sameCatalogView(base, timed, root)).toBe(false)
+    const tokens = view({
+      [CHILD]: {
+        ...base.summaries[CHILD]!,
+        projectionValues: {
+          tokenUsage: {
+            uncachedInputTokens: 1, unreportedInputTokens: 0, outputTokens: 0,
+            cacheReadTokens: 0, cacheWriteTokens: 0,
+          },
+        },
+      },
+    })
+    expect(sameCatalogView(base, tokens, root)).toBe(false)
+    const stranger = summary('stranger' as SessionId, 2)
+    expect(sameCatalogView(
+      view({ ...base.summaries, [stranger.id]: stranger }),
+      view({ ...base.summaries, [stranger.id]: { ...stranger, displayTitle: 'other' } }),
+      root,
+    )).toBe(true)
+    expect(sameCatalogView(base, view({}), root)).toBe(false)
+    expect(sameCatalogView(view({}), base, root)).toBe(false)
+    const loopA = 'loop-a' as SessionId
+    const loopB = 'loop-b' as SessionId
+    const looped = view({
+      [loopA]: { ...summary(loopA, 1), origin: 'subagent', parentId: loopB },
+      [loopB]: { ...summary(loopB, 1), origin: 'subagent', parentId: loopA },
+    })
+    const loopedNext = view({
+      [loopA]: { ...summary(loopA, 1), origin: 'subagent', parentId: loopB, displayTitle: 'moved' },
+      [loopB]: looped.summaries[loopB]!,
+    })
+    expect(sameCatalogView(looped, loopedNext, root)).toBe(true)
+    const orphan = view({
+      [CHILD]: { ...child, origin: 'subagent' },
+    })
+    expect(sameCatalogView(base, orphan, root)).toBe(false)
+    const rootSummary = summary(PARENT, 3)
+    const withRoot = view({ ...base.summaries, [PARENT]: rootSummary })
+    expect(sameCatalogView(withRoot, view({
+      ...base.summaries,
+      [PARENT]: { ...rootSummary, displayTitle: 'parent title' },
+    }), root)).toBe(false)
+    expect(sameCatalogView(withRoot, view({
+      ...base.summaries,
+      [PARENT]: { ...rootSummary, runningDescendantCount: 4 },
+    }), root)).toBe(false)
+    expect(sameCatalogView(withRoot, view({
+      ...base.summaries,
+      [PARENT]: { ...rootSummary, running: true },
+    }), root)).toBe(false)
   })
 })
 

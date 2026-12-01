@@ -7,7 +7,7 @@ import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { useState, type ReactNode } from 'react'
 import { bindSnapshotSelector } from '@shres-code/shres-code-client-web-react'
 import {
-  createSnapshotStore, EMPTY_CHAT_SNAPSHOT, EMPTY_CONVERSATION_VIEWS,
+  createSnapshotStore, EMPTY_CHAT_SNAPSHOT, EMPTY_CONVERSATION_VIEWS, indexSubagentDescendants,
 } from '@shres-code/shres-code-client-runtime/client'
 import type {
   ConversationSnapshot, SessionId, SessionListState, SessionSummary, WorkspaceId, WorkspaceListState,
@@ -144,13 +144,19 @@ function mount(
   const listed = options.omitSummaryRow !== true
   // Lineage seeds ride byId only: the runtime list keeps addressed rows out of ids.
   const descendants = options.descendants ?? []
+  const byId: Record<SessionId, SessionSummary> = {
+    [root]: rootRow,
+    ...listed && { [SID]: childRow },
+    ...Object.fromEntries(descendants.map(entry => [entry.id, entry])),
+  }
+  const runningByParent = indexSubagentDescendants(byId)
+  for (const [id, summary] of Object.entries(byId) as [SessionId, SessionSummary][]) {
+    const running = runningByParent.get(id)?.runningCount ?? 0
+    if (running > 0) byId[id] = { ...summary, runningDescendantCount: running }
+  }
   const sessions = createSnapshotStore<SessionListState>({
     ids: listed ? [root, SID] : [root],
-    byId: {
-      [root]: rootRow,
-      ...listed && { [SID]: childRow },
-      ...Object.fromEntries(descendants.map(entry => [entry.id, entry])),
-    },
+    byId,
     current: SID,
     phase: 'ready', subagentsByParent: {}, jobsBySession: {}, currentAddress: undefined,
   })
@@ -727,6 +733,7 @@ describe('Activity trigger running-subagent count', () => {
         ...stopped,
         byId: {
           ...stopped.byId,
+          [SID]: { ...stopped.byId[SID]!, runningDescendantCount: 0 },
           [sid('run-1')]: row('run-1', { parentId: SID, origin: 'subagent' }),
         },
       })
