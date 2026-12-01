@@ -327,14 +327,30 @@ function makeHarness(init?: Partial<ConversationSnapshot>) {
           inspectCall: nodeOwner.inspectCall,
         }
         toolOwners.push(tool)
+        // Mirrors ui-tool's row contract: one wrapper per call, root first, and
+        // data-selected only on the call the owner share names.
+        const selected = (callId: string) => (tool.selectedCallId === callId ? 'true' : undefined)
         return (
-          <div
-            data-testid={`tool-seat-${tool.callId}`}
-            data-chat-anchor-key={`call:${tool.callId}`}
-            data-chat-call-id={tool.callId}
-          >
-            {tool.toolName || '(unnamed)'}:{tool.callId}
-          </div>
+          <>
+            <div
+              data-testid={`tool-seat-${tool.callId}`}
+              data-chat-anchor-key={`call:${tool.callId}`}
+              data-chat-call-id={tool.callId}
+              data-selected={selected(tool.callId)}
+            >
+              {tool.toolName || '(unnamed)'}:{tool.callId}
+            </div>
+            {block.subCalls.map(child => (
+              <div
+                key={child.callId}
+                data-testid={`subcall-${child.callId}`}
+                data-chat-call-id={child.callId}
+                data-selected={selected(child.callId)}
+              >
+                {child.callId}
+              </div>
+            ))}
+          </>
         )
       }
       default:
@@ -435,6 +451,13 @@ function pinnedChat() {
     setHeight: (value: number) => { height = value },
     top: () => scroller.scrollTop,
   }
+}
+
+/** The call ids the rendered Tool rows mark as selected (ui-tool's row contract). */
+function selectedRowIds(container: HTMLElement): (string | null)[] {
+  return [...container.querySelectorAll('[data-chat-call-id]')]
+    .filter(row => row.getAttribute('data-selected') === 'true')
+    .map(row => row.getAttribute('data-chat-call-id'))
 }
 
 /** Simulate reader input (any device): a delivered position that deviates
@@ -1068,6 +1091,53 @@ describe('ChatView', () => {
     expect(h.toolOwners.at(-1)?.selectedCallId).toBeUndefined()
     act(() => { h.setSelection({ turnSeq: 3, callId: 'a', toolName: 'bash' }) })
     expect(h.toolOwners.at(-1)?.selectedCallId).toBe('a')
+  })
+
+  it('marks the selected call on its own row only, nested calls included', () => {
+    const h = makeHarness({
+      nodes: [
+        user(1, 'q'),
+        assistant(2, 'a'),
+        toolResult(3, 'a'),
+        toolResult(4, 'b'),
+        { ...toolResult(5, 'c'), subCalls: [toolResult(5, 'c:nested')] },
+      ],
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(selectedRowIds(view.container)).toEqual([])
+
+    act(() => { h.setSelection({ turnSeq: 4, callId: 'b' }) })
+    expect(selectedRowIds(view.container)).toEqual(['b'])
+
+    act(() => { h.setSelection({ turnSeq: 3, callId: 'a' }) })
+    expect(selectedRowIds(view.container)).toEqual(['a'])
+    // The seats that lost the id carry none, so the rows they render stay unmarked.
+    const latestOwners = new Map(h.toolOwners.map(owner => [owner.callId, owner]))
+    expect([...latestOwners.values()].filter(owner => owner.selectedCallId !== undefined)
+      .map(owner => owner.callId)).toEqual(['a'])
+
+    act(() => { h.setSelection({ turnSeq: 5, callId: 'c:nested' }) })
+    expect(selectedRowIds(view.container)).toEqual(['c:nested'])
+
+    act(() => { h.setSelection({ kind: 'file', path: '/tmp/report.md' }) })
+    expect(selectedRowIds(view.container)).toEqual([])
+  })
+
+  it('keeps a selected running call marked after it settles into log order', () => {
+    const h = makeHarness({
+      nodes: [user(1, 'q')],
+      runningCalls: [runningCall('r1')],
+      running: true,
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    act(() => { h.setSelection({ turnSeq: 2, callId: 'r1' }) })
+    expect(selectedRowIds(view.container)).toEqual(['r1'])
+    // The node identity changes with the lifecycle form, so the seat rebuilds
+    // its call-id set from the settled node and keeps the mark.
+    act(() => {
+      h.set({ nodes: [user(1, 'q'), toolResult(3, 'r1')], runningCalls: [], running: false })
+    })
+    expect(selectedRowIds(view.container)).toEqual(['r1'])
   })
 
   it('hands running calls to a live Tool group', () => {
