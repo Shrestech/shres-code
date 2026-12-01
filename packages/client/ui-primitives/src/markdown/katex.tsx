@@ -19,7 +19,10 @@
  * transcript contains math ever pays for it. A math node renders its TeX
  * source until the import lands, then {@link MathNode} re-renders through
  * {@link renderTexToReact} — the same plain-then-upgrade shape the lazy
- * grammar set uses in `highlight.ts`.
+ * grammar set uses in `highlight.ts`. An import that fails (an unreachable
+ * chunk, a blocked CDN path) leaves math as readable TeX source: the failure is
+ * reported once, the latch resets so a later math node retries, and nothing in
+ * the transcript breaks.
  */
 
 import { createElement, useMemo, useSyncExternalStore } from 'react'
@@ -34,6 +37,8 @@ type KatexEngine = KatexImport['default']
 let engine: KatexEngine | undefined
 /** Whether the dynamic import has been started, so it is requested exactly once. */
 let requested = false
+/** Whether a failed import has been reported, so a math-heavy session logs it once. */
+let failureReported = false
 /** Subscribers re-rendered after the engine registers (React callers). */
 const listeners = new Set<() => void>()
 /** Bumped when the engine lands; the `useSyncExternalStore` snapshot. */
@@ -76,6 +81,15 @@ function ensureEngine(): KatexEngine | undefined {
         engine = module.default
         loadCount += 1
         for (const listener of listeners) listener()
+      })
+      .catch((error: unknown) => {
+        // Math stays readable as its TeX source. Reset the latch so a later math
+        // node retries the import, and report once: a transcript with many math
+        // nodes would otherwise repeat the same failure per node.
+        requested = false
+        if (failureReported) return
+        failureReported = true
+        console.error('math rendering: the KaTeX module failed to load; showing TeX source', error)
       })
   }
   return undefined
