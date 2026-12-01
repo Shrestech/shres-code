@@ -18,7 +18,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import type { ConsoleMessage, ElectronApplication, Page } from 'playwright'
+import type { CDPSession, ConsoleMessage, ElectronApplication, Page } from 'playwright'
 import { _electron } from 'playwright'
 import { describe, expect, it } from 'vitest'
 import { prepareDevelopmentProject } from '../scripts/development-project.ts'
@@ -59,6 +59,14 @@ const STORM_FOREGROUND = { ...STORM_PACING, chunkCount: 20_000 } as const
  * count into a thirteen-minute run. Both scenarios report lines per second.
  */
 const STORM_HIDDEN = { ...STORM_PACING, chunkCount: 6_400 } as const
+/** Sidebar rows the session-list scenario renders. */
+const BULK_SESSIONS = 1_000
+/** A bulk session that is not the open one, so its frames update a background projection. */
+const STREAM_SESSION_ID = 'fx-bulk-0500'
+/** ~10 s of frames into a non-current session while the current session stays idle. */
+const SESSION_LIST_STORM = { chunkCount: 40_000, chunksPerInterval: 64, intervalMs: 16 } as const
+/** One turn, 60 steps of 200 chunks, with a tool round closing every step (~10 s of pacing). */
+const AGENTIC_TURN = { steps: 60, chunksPerStep: 200, chunksPerInterval: 20, intervalMs: 16 } as const
 
 /** V8 tracing categories carrying script compile and evaluation events. */
 const V8_TRACE_CATEGORIES = 'v8,v8.compile,disabled-by-default-v8.compile,v8.execute'
@@ -448,18 +456,45 @@ const READ_STORM_PROBE_SOURCE = String.raw`(() => {
 })()`
 
 /**
- * Start the fixture's reasoning storm.
+ * Start the fixture's reasoning storm on one session.
+ * @param sessionId - session the storm streams into, current or not.
  * @param scenario - chunk count and pacing.
  * @returns the completion marker the renderer must show.
  */
-function startStormSource(scenario: StormScenario): string {
+function startStormSource(sessionId: string, scenario: StormScenario): string {
   return '(() => {\n'
     + '  const hooks = window.__fxTiming\n'
     + '  if (hooks === undefined) throw new Error("desktop perf: the fixture timing hooks are unavailable")\n'
-    + '  return hooks.startReasoningChunkStorm("' + FIXTURE_SESSION_ID + '", ' + String(scenario.chunkCount)
+    + '  return hooks.startReasoningChunkStorm(' + JSON.stringify(sessionId) + ', ' + String(scenario.chunkCount)
     + ', ' + String(scenario.chunksPerInterval) + ', ' + String(scenario.intervalMs) + ')\n'
     + '})()'
 }
+
+/**
+ * Start the fixture's single-turn agentic storm.
+ * @param sessionId - session the turn streams into.
+ * @param plan - step count and pacing.
+ * @returns the completion marker the last step renders.
+ */
+function startAgenticTurnSource(sessionId: string, plan: AgenticTurnPlan): string {
+  return '(() => {\n'
+    + '  const hooks = window.__fxTiming\n'
+    + '  if (hooks === undefined) throw new Error("desktop perf: the fixture timing hooks are unavailable")\n'
+    + '  return hooks.startAgenticTurnStorm(' + JSON.stringify(sessionId) + ', ' + String(plan.steps)
+    + ', ' + String(plan.chunksPerStep) + ', ' + String(plan.chunksPerInterval) + ', ' + String(plan.intervalMs) + ')\n'
+    + '})()'
+}
+
+/** Page-side read of the agentic storm's progress. */
+const AGENTIC_STATE_SOURCE = String.raw`(() => {
+  const hooks = window.__fxTiming
+  return hooks === undefined ? null : hooks.agenticTurnStormState()
+})()`
+/** Page-side read of the mux frames the client's stream consumer accepted. */
+const MUX_FRAME_COUNT_SOURCE = String.raw`(() => {
+  const hooks = window.__fxTiming
+  return hooks === undefined ? -1 : hooks.muxFrameCount()
+})()`
 
 /**
  * Run one reasoning-chunk storm and collect renderer cost facts.
@@ -480,7 +515,7 @@ async function runChunkStorm(
   try {
     await page.evaluate(INSTALL_STORM_PROBE_SOURCE)
     const startedAt = performance.now()
-    const marker = await page.evaluate(startStormSource(scenario)) as string
+    const marker = await page.evaluate(startStormSource(FIXTURE_SESSION_ID, scenario)) as string
     const running = page.locator('[data-variant="think"][data-state="running"]').last()
     await running.waitFor({ timeout: UI_TIMEOUT_MS })
     for (;;) {
@@ -668,7 +703,7 @@ async function dismissWelcomeNotice(page: Page): Promise<boolean> {
  * Boot the fixture transport and open its scripted session.
  * @param shell - running application.
  */
-async function openFixtureSession(shell: Shell): Promise<void> {
+async function openFixtureSession(shell: Shell, url: string = FIXTURE_URL): Promise<void> {
   // The fixture client reads the persisted current session at boot, so the
   // selection must exist before the document loads.
   await shell.page.evaluate(
@@ -677,7 +712,7 @@ async function openFixtureSession(shell: Shell): Promise<void> {
     },
     FIXTURE_SESSION_ID,
   )
-  await loadApplicationDocument(shell.app, FIXTURE_URL)
+  await loadApplicationDocument(shell.app, url)
   await shell.page.waitForSelector(SETTLED_SELECTOR, { timeout: BOOT_TIMEOUT_MS, state: 'attached' })
   try {
     await shell.page.locator(CHAT_FLOW_SELECTOR).first().waitFor({ timeout: 15_000 })
@@ -692,6 +727,344 @@ async function openFixtureSession(shell: Shell): Promise<void> {
 }
 
 
+/** Renderer cost sampled from CDP rather than wall clock. */
+interface RendererCost {
+  readonly scriptMs: number
+  readonly taskMs: number
+  readonly layoutMs: number
+  readonly recalcStyleMs: number
+  /** JS heap in use, or null when the Runtime domain is unavailable. */
+  readonly heapUsedMb: number | null
+}
+
+interface AgenticTurnPlan {
+  readonly steps: number
+  readonly chunksPerStep: number
+  readonly chunksPerInterval: number
+  readonly intervalMs: number
+}
+
+interface SessionListStormReport {
+  readonly sessions: number
+  readonly sidebarRows: number
+  readonly streamingSessionId: string
+  readonly currentSessionIdle: boolean
+  readonly chunkCount: number
+  readonly chunksPerInterval: number
+  readonly intervalMs: number
+  readonly emitted: number
+  readonly wallMs: number
+  readonly chunksPerSecond: number
+  readonly framesDelivered: number
+  readonly framesPerSecond: number
+  readonly scriptMs: number
+  readonly taskMs: number
+  readonly layoutMs: number
+  readonly recalcStyleMs: number
+  readonly scriptShareOfTask: number
+  readonly heapStartMb: number | null
+  readonly heapEndMb: number | null
+  readonly heapDeltaMb: number | null
+  readonly longTasks: number
+  readonly longTaskTotalMs: number
+  readonly longTaskMaxMs: number
+  readonly longTaskP95Ms: number
+  readonly maxHeartbeatDelayMs: number
+  readonly consoleWarnings: number
+  readonly pageErrors: number
+  readonly overflowCloseLines: number
+  readonly reconnectLines: number
+}
+
+interface AgenticTurnReport {
+  readonly plan: AgenticTurnPlan
+  readonly emitted: number
+  readonly wallMs: number
+  readonly chunksPerSecond: number
+  readonly framesDelivered: number
+  readonly framesPerSecond: number
+  readonly scriptMs: number
+  readonly taskMs: number
+  readonly layoutMs: number
+  readonly recalcStyleMs: number
+  readonly perStepScriptMs: readonly number[]
+  readonly stepBoundaryTotalMs: number
+  readonly stepBoundaryMaxMs: number
+  readonly heapStartMb: number | null
+  readonly heapEndMb: number | null
+  readonly heapDeltaMb: number | null
+  readonly longTasks: number
+  readonly longTaskTotalMs: number
+  readonly longTaskMaxMs: number
+  readonly maxHeartbeatDelayMs: number
+  readonly markerRendered: boolean
+  readonly consoleWarnings: number
+  readonly pageErrors: number
+}
+
+/**
+ * Read the mux frames the client's stream consumer has accepted.
+ * @param page - application window booted on the fixture transport.
+ * @returns the delivery counter, which fails loud when the fixture is absent.
+ */
+async function muxFrameCount(page: Page): Promise<number> {
+  const count = await page.evaluate(MUX_FRAME_COUNT_SOURCE)
+  if (typeof count !== 'number') throw new Error('desktop perf: the fixture mux frame counter is unavailable')
+  return count
+}
+
+/**
+ * Read renderer cost from CDP at one instant.
+ * @param session - the renderer page's CDP session, with the Performance domain enabled.
+ * @returns the accumulated Chromium counters and the current JS heap usage.
+ */
+async function rendererCost(session: CDPSession): Promise<RendererCost> {
+  const payload = await session.send('Performance.getMetrics')
+  const metric = (name: string): number => payload.metrics.find(entry => entry.name === name)?.value ?? 0
+  let heapUsedMb: number | null = null
+  try {
+    const heap = await session.send('Runtime.getHeapUsage') as { usedSize: number }
+    heapUsedMb = rounded(heap.usedSize / 1_048_576)
+  } catch {
+    // The Runtime domain can be unavailable under some embeddings; the lane
+    // still reports CPU and long-task cost.
+    heapUsedMb = null
+  }
+  return {
+    scriptMs: rounded(metric('ScriptDuration') * 1_000),
+    taskMs: rounded(metric('TaskDuration') * 1_000),
+    layoutMs: rounded(metric('LayoutDuration') * 1_000),
+    recalcStyleMs: rounded(metric('RecalcStyleDuration') * 1_000),
+    heapUsedMb,
+  }
+}
+
+function costDelta(before: RendererCost, after: RendererCost): RendererCost {
+  return {
+    scriptMs: rounded(after.scriptMs - before.scriptMs),
+    taskMs: rounded(after.taskMs - before.taskMs),
+    layoutMs: rounded(after.layoutMs - before.layoutMs),
+    recalcStyleMs: rounded(after.recalcStyleMs - before.recalcStyleMs),
+    heapUsedMb: after.heapUsedMb,
+  }
+}
+
+function heapDelta(before: number | null, after: number | null): number | null {
+  return before === null || after === null ? null : rounded(after - before)
+}
+
+/**
+ * Force the renderer to drop garbage so two heap samples are comparable.
+ * @param session - the renderer page's CDP session.
+ */
+async function collectGarbage(session: CDPSession): Promise<void> {
+  await session.send('HeapProfiler.collectGarbage').catch(() => undefined)
+}
+
+interface ProbeFacts {
+  readonly longTasks: number[]
+  readonly maxHeartbeatDelayMs: number
+  readonly samples: number
+  readonly visibilityState: string
+}
+
+/**
+ * Install the long-task and heartbeat probe in the page.
+ * @param page - application window.
+ */
+async function probeFacts(page: Page): Promise<ProbeFacts> {
+  return page.evaluate(READ_STORM_PROBE_SOURCE) as Promise<ProbeFacts>
+}
+
+function longTaskFields(longTasks: readonly number[]): { count: number; totalMs: number; maxMs: number; p95Ms: number } {
+  return {
+    count: longTasks.length,
+    totalMs: rounded(longTasks.reduce((sum, value) => sum + value, 0)),
+    maxMs: rounded(Math.max(0, ...longTasks)),
+    p95Ms: rounded(p95(longTasks)),
+  }
+}
+
+/**
+ * Scenario: a 1,000-row sidebar with one non-current session streaming.
+ * @param app - running application.
+ * @param page - window booted on the fixture transport with the bulk list.
+ * @returns measured facts.
+ */
+async function runSessionListStorm(app: ElectronApplication, page: Page): Promise<SessionListStormReport> {
+  const session = await app.context().newCDPSession(page)
+  const tripwire = watchConsole(page)
+  try {
+    await session.send('Performance.enable')
+    await page.evaluate(INSTALL_STORM_PROBE_SOURCE)
+    await collectGarbage(session)
+    const before = await rendererCost(session)
+    const framesBefore = await muxFrameCount(page)
+    const sidebarRows = await page.getByRole('treeitem').count()
+    const startedAt = performance.now()
+    await page.evaluate(startStormSource(STREAM_SESSION_ID, SESSION_LIST_STORM))
+    for (;;) {
+      const state = await page.evaluate(STORM_STATE_SOURCE) as { emitted: number } | null
+      if (state !== null && state.emitted >= SESSION_LIST_STORM.chunkCount) break
+      if (performance.now() - startedAt > STORM_TIMEOUT_MS) {
+        throw new Error('desktop perf: session-list storm stalled at ' + String(state?.emitted ?? 0) + ' chunks')
+      }
+      await delay(100)
+    }
+    const wallMs = performance.now() - startedAt
+    const probe = await probeFacts(page)
+    const framesDelivered = await muxFrameCount(page) - framesBefore
+    await collectGarbage(session)
+    const after = await rendererCost(session)
+    const cost = costDelta(before, after)
+    const longTasks = longTaskFields(probe.longTasks)
+    const currentChatRunning = await page.locator('[data-variant="think"][data-state="running"]').count()
+    return {
+      sessions: BULK_SESSIONS,
+      sidebarRows,
+      streamingSessionId: STREAM_SESSION_ID,
+      // The current session is idle when no Think row is running in its chat.
+      currentSessionIdle: currentChatRunning === 0,
+      chunkCount: SESSION_LIST_STORM.chunkCount,
+      chunksPerInterval: SESSION_LIST_STORM.chunksPerInterval,
+      intervalMs: SESSION_LIST_STORM.intervalMs,
+      emitted: SESSION_LIST_STORM.chunkCount,
+      wallMs: rounded(wallMs),
+      chunksPerSecond: rounded(SESSION_LIST_STORM.chunkCount / (wallMs / 1_000)),
+      framesDelivered,
+      framesPerSecond: rounded(framesDelivered / (wallMs / 1_000)),
+      scriptMs: cost.scriptMs,
+      taskMs: cost.taskMs,
+      layoutMs: cost.layoutMs,
+      recalcStyleMs: cost.recalcStyleMs,
+      scriptShareOfTask: cost.taskMs === 0 ? 0 : rounded(cost.scriptMs / cost.taskMs),
+      heapStartMb: before.heapUsedMb,
+      heapEndMb: after.heapUsedMb,
+      heapDeltaMb: heapDelta(before.heapUsedMb, after.heapUsedMb),
+      longTasks: longTasks.count,
+      longTaskTotalMs: longTasks.totalMs,
+      longTaskMaxMs: longTasks.maxMs,
+      longTaskP95Ms: longTasks.p95Ms,
+      maxHeartbeatDelayMs: rounded(Math.max(0, probe.maxHeartbeatDelayMs)),
+      consoleWarnings: tripwire.warnings.length,
+      pageErrors: tripwire.errors.length,
+      overflowCloseLines: countMatching([...tripwire.warnings, ...tripwire.errors], /fell behind|overflow/iu),
+      reconnectLines: countMatching([...tripwire.warnings, ...tripwire.errors], /reconnect/iu),
+    }
+  } finally {
+    tripwire.stop()
+    await session.detach().catch(() => undefined)
+  }
+}
+
+/**
+ * Scenario: one agentic turn of many steps, each closing with a tool round.
+ * @param app - running application.
+ * @param page - window booted on the fixture transport with the long session open.
+ * @returns measured facts, including a script-time delta per step.
+ */
+async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<AgenticTurnReport> {
+  const session = await app.context().newCDPSession(page)
+  const tripwire = watchConsole(page)
+  try {
+    await session.send('Performance.enable')
+    await page.evaluate(INSTALL_STORM_PROBE_SOURCE)
+    await collectGarbage(session)
+    const before = await rendererCost(session)
+    const framesBefore = await muxFrameCount(page)
+    const startedAt = performance.now()
+    const marker = await page.evaluate(startAgenticTurnSource(FIXTURE_SESSION_ID, AGENTIC_TURN)) as string
+    const perStepScriptMs: number[] = []
+    let lastScriptMs = before.scriptMs
+    let lastStep = 0
+    for (;;) {
+      const state = await page.evaluate(AGENTIC_STATE_SOURCE) as { step: number; emitted: number } | null
+      if (state !== null && state.step > lastStep) {
+        // Sample at the boundary: the delta belongs to the step that just closed.
+        const sample = await rendererCost(session)
+        perStepScriptMs.push(rounded(sample.scriptMs - lastScriptMs))
+        lastScriptMs = sample.scriptMs
+        lastStep = state.step
+      }
+      const done = state === null || state.step >= AGENTIC_TURN.steps
+      if (done && (state === null || state.emitted >= AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep)) break
+      if (performance.now() - startedAt > STORM_TIMEOUT_MS) {
+        throw new Error('desktop perf: agentic turn stalled at step ' + String(state?.step ?? 0))
+      }
+      await delay(50)
+    }
+    const wallMs = performance.now() - startedAt
+    const probe = await probeFacts(page)
+    const framesDelivered = await muxFrameCount(page) - framesBefore
+    await collectGarbage(session)
+    const after = await rendererCost(session)
+    const cost = costDelta(before, after)
+    const longTasks = longTaskFields(probe.longTasks)
+    const rendered = await page.getByText(marker, { exact: false }).count()
+    return {
+      plan: AGENTIC_TURN,
+      emitted: AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep,
+      wallMs: rounded(wallMs),
+      chunksPerSecond: rounded((AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep) / (wallMs / 1_000)),
+      framesDelivered,
+      framesPerSecond: rounded(framesDelivered / (wallMs / 1_000)),
+      scriptMs: cost.scriptMs,
+      taskMs: cost.taskMs,
+      layoutMs: cost.layoutMs,
+      recalcStyleMs: cost.recalcStyleMs,
+      perStepScriptMs,
+      stepBoundaryTotalMs: rounded(perStepScriptMs.reduce((sum, value) => sum + value, 0)),
+      stepBoundaryMaxMs: rounded(Math.max(0, ...perStepScriptMs)),
+      heapStartMb: before.heapUsedMb,
+      heapEndMb: after.heapUsedMb,
+      heapDeltaMb: heapDelta(before.heapUsedMb, after.heapUsedMb),
+      longTasks: longTasks.count,
+      longTaskTotalMs: longTasks.totalMs,
+      longTaskMaxMs: longTasks.maxMs,
+      maxHeartbeatDelayMs: rounded(Math.max(0, probe.maxHeartbeatDelayMs)),
+      markerRendered: rendered > 0,
+      consoleWarnings: tripwire.warnings.length,
+      pageErrors: tripwire.errors.length,
+    }
+  } finally {
+    tripwire.stop()
+    await session.detach().catch(() => undefined)
+  }
+}
+
+/**
+ * Try the CDP mechanisms that could make a visible window's renderer believe it
+ * is hidden, and report what each one achieved.
+ * @param page - application window.
+ * @param session - the page's CDP session.
+ * @returns the mechanism that produced a hidden document, if any, with the observed state.
+ */
+async function probeVisibilityEmulation(
+  page: Page,
+  session: CDPSession,
+): Promise<{ method: string | null; visibilityState: string; attempts: string[] }> {
+  const attempts: string[] = []
+  for (const [method, params] of [
+    ['Emulation.setPageVisibilityState', { visibilityState: 'hidden' }],
+    ['Emulation.setVisibilityOverride', { visibilityState: 'hidden' }],
+    ['Emulation.setFocusEmulationEnabled', { enabled: false }],
+  ] as const) {
+    try {
+      // Playwright types send() against its known protocol commands; the
+      // visibility mechanisms are probed by name because availability varies
+      // with the embedded Chromium.
+      await (session.send as (name: string, args?: object) => Promise<unknown>)(method, params)
+    } catch {
+      attempts.push(method + ': unsupported')
+      continue
+    }
+    const state = await page.evaluate(() => document.visibilityState)
+    attempts.push(method + ': ' + state)
+    if (state === 'hidden') return { method: method, visibilityState: state, attempts }
+  }
+  return { method: null, visibilityState: await page.evaluate(() => document.visibilityState), attempts }
+}
+
 describe('manual desktop performance: start, stream storm, and history restore', () => {
   it('reports cold and warm start plus foreground and hidden reasoning storms', async () => {
     const world = await createWorld('start')
@@ -700,6 +1073,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
     let warmStart: StartPhases | undefined
     let foreground: StormReport | undefined
     let hidden: StormReport | undefined
+    let visibilityEmulation: { method: string | null; visibilityState: string; attempts: string[] } | null = null
     let compilation: ScriptCompilation | null = null
     try {
       shell = await launchShell(world)
@@ -709,6 +1083,12 @@ describe('manual desktop performance: start, stream storm, and history restore',
 
       await openFixtureSession(shell)
       await setWindowHidden(shell.app, true)
+      const hiddenSession = await shell.app.context().newCDPSession(shell.page)
+      try {
+        visibilityEmulation = await probeVisibilityEmulation(shell.page, hiddenSession)
+      } finally {
+        await hiddenSession.detach().catch(() => undefined)
+      }
       hidden = await runChunkStorm(shell.app, shell.page, 'hidden', STORM_HIDDEN)
       await setWindowHidden(shell.app, false)
       await shell.app.close()
@@ -730,6 +1110,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
         warmStart,
         foregroundStorm: foreground,
         hiddenStorm: hidden,
+        hiddenVisibilityEmulation: visibilityEmulation,
         warmNavigationCompilation: compilation,
       }, null, 2))
     } finally {
@@ -801,6 +1182,52 @@ describe('manual desktop performance: start, stream storm, and history restore',
           restoredTurns,
           restoreMs,
         },
+      }, null, 2))
+    } finally {
+      await shell?.app.close().catch(() => undefined)
+      await rm(world.home, { recursive: true, force: true })
+      await rm(world.projectRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('reports a 1,000-session sidebar while a non-current session streams', async () => {
+    const world = await createWorld('sidebar')
+    let shell: Shell | undefined
+    try {
+      shell = await launchShell(world)
+      await openFixtureSession(shell, FIXTURE_URL + '&fixtureSessions=' + String(BULK_SESSIONS))
+      const report = await runSessionListStorm(shell.app, shell.page)
+      expect(report.emitted).toBe(SESSION_LIST_STORM.chunkCount)
+      expect(report.sidebarRows).toBeGreaterThan(0)
+      expect(report.framesDelivered).toBeGreaterThan(0)
+      console.info('DESKTOP_PERF_RESULT ' + JSON.stringify({
+        scenario: 'session-list-storm',
+        machine: { platform: process.platform, arch: process.arch, node: process.version },
+        start: shell.start,
+        report,
+      }, null, 2))
+    } finally {
+      await shell?.app.close().catch(() => undefined)
+      await rm(world.home, { recursive: true, force: true })
+      await rm(world.projectRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('reports one long agentic turn with per-step script cost', async () => {
+    const world = await createWorld('agentic')
+    let shell: Shell | undefined
+    try {
+      shell = await launchShell(world)
+      await openFixtureSession(shell)
+      const report = await runAgenticTurn(shell.app, shell.page)
+      expect(report.perStepScriptMs.length).toBe(AGENTIC_TURN.steps)
+      expect(report.emitted).toBe(AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep)
+      expect(report.framesDelivered).toBeGreaterThan(0)
+      console.info('DESKTOP_PERF_RESULT ' + JSON.stringify({
+        scenario: 'agentic-turn',
+        machine: { platform: process.platform, arch: process.arch, node: process.version },
+        start: shell.start,
+        report,
       }, null, 2))
     } finally {
       await shell?.app.close().catch(() => undefined)

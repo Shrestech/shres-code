@@ -1446,6 +1446,21 @@ interface ReasoningChunkStormState {
   emitting: boolean
 }
 
+interface AgenticTurnStormState {
+  sessionId: string
+  steps: number
+  chunksPerStep: number
+  chunksPerInterval: number
+  intervalMs: number
+  /** Steps fully closed (their tool round emitted), i.e. the next step to fill. */
+  step: number
+  /** Chunks emitted into the open step. */
+  emittedInStep: number
+  emitted: number
+  marker: string
+  emitting: boolean
+}
+
 /** Deterministic fixture branches used by keyless Web assembly tests. */
 export interface FixtureOptions {
   /** Start with no real Workspace or Session. */
@@ -1458,6 +1473,8 @@ export interface FixtureOptions {
   dropSessionCreateResponse?: boolean
   /** Order of the two successful create frames. */
   createFrameOrder?: 'session-first' | 'workspace-first'
+  /** Extra untitled sessions listed under the fixture Workspace (sidebar load). */
+  sidebarSessions?: number
 }
 
 /** Inbox pump shared by both stream generators (FrameQueue pattern: ONE abort listener hung
@@ -1517,6 +1534,8 @@ export interface FixtureWorld {
   readonly api: ApiProxy
   /** Generic Remote caller for the endpoints business services own. */
   readonly rpc: ClientConnectionRpc
+  /** Delivery counters the timing hooks report (browser performance lanes). */
+  readonly counters: { muxFrames: number }
 }
 
 /**
@@ -1531,12 +1550,31 @@ export function createFixtureFaces(options: FixtureOptions = {}): FixtureWorld {
 
 /** Build the fixture's legacy API and Remote RPC faces over one state graph. */
 function createFixtureWorld(options: FixtureOptions): FixtureWorld {
+  /** Frames the client's mux stream actually consumed, not the frames the fixture produced. */
+  const counters = { muxFrames: 0 }
   // The resident fixture sessions all carry history, so none of them is blank.
   const sessions: SessionSummary[] = options.empty ? [] : [
     { sessionId: sid('fx-alpha'), updatedAt: Date.now(), running: true, blank: false, cwd: '/tmp/fixture' },
     { sessionId: sid('fx-beta'), updatedAt: Date.now() - 60_000, running: false, blank: false, parentSessionId: sid('fx-alpha'), cwd: '/tmp/fixture' },
     { sessionId: sid('fx-gamma'), updatedAt: Date.now() - 120_000, running: false, blank: false, cwd: '/tmp/fixture' },
   ]
+  // Bulk sidebar rows for the desktop performance lane: each extra session is a
+  // listed, untitled, log-less row under the fixture Workspace, so the cost the
+  // lane measures is the sidebar list model plus one streaming non-current
+  // session, with no additional history to render.
+  const extraSessionIds: SessionId[] = Array.from(
+    { length: options.sidebarSessions ?? 0 },
+    (_, index) => sid('fx-bulk-' + String(index).padStart(4, '0')),
+  )
+  for (const [index, sessionId] of extraSessionIds.entries()) {
+    sessions.push({
+      sessionId,
+      updatedAt: Date.now() - 180_000 - index,
+      running: false,
+      blank: false,
+      cwd: '/tmp/fixture',
+    })
+  }
   const logs = new Map<SessionId, SessionEvent[]>([[sid('fx-alpha'), buildAlphaLog()]])
   const modelSelections = new Map<SessionId, ModelSelection>(sessions.map(session => [
     session.sessionId,
@@ -1579,6 +1617,7 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
     createdAt: fixtureEpoch,
     updatedAt: fixtureEpoch,
   }]
+  workspaces[0]?.sessionIds.push(...extraSessionIds)
   let nextWorkspace = 1
   // Registry-global archive set mirroring the host: archived sessions keep
   // their workspace accounting slot and only grouping surfaces hide them.
@@ -1964,6 +2003,8 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
   const retryScenarios = new Map<SessionId, { turn: number; stepStarted: boolean }>()
   /** The single opt-in browser stress producer; normal fixture journeys never start it. */
   let activeReasoningChunkStorm: ReasoningChunkStormState | null = null
+  /** The single opt-in agentic-turn producer; normal fixture journeys never start it. */
+  let activeAgenticTurnStorm: AgenticTurnStormState | null = null
 
   // Timing-acceptance hooks (browser test backdoor): the in-memory fixture is
   // ideally timed. These let
@@ -2066,6 +2107,158 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
     /** Return a copy so browser probes cannot mutate the active producer. */
     reasoningChunkStormState(): ReasoningChunkStormState | null {
       return activeReasoningChunkStorm === null ? null : { ...activeReasoningChunkStorm }
+    },
+    /** Mux frames the client's stream consumer has accepted since boot. */
+    muxFrameCount(): number {
+      return counters.muxFrames
+    },
+    /**
+     * Start one synthetic agentic turn: paced reasoning chunks per step with a
+     * tool round closing each step, so a browser lane can separate per-step
+     * projection cost from per-chunk streaming cost.
+     * @param id - target session.
+     * @param steps - steps to open in the single turn.
+     * @param chunksPerStep - reasoning deltas each step emits.
+     * @param chunksPerInterval - deltas appended per pacing interval.
+     * @param intervalMs - pacing interval.
+     * @returns the completion marker the final step renders.
+     */
+    startAgenticTurnStorm(
+      id: string,
+      steps: number,
+      chunksPerStep: number,
+      chunksPerInterval: number,
+      intervalMs: number,
+    ): string {
+      for (const [label, value] of [
+        ['step count', steps],
+        ['chunks per step', chunksPerStep],
+        ['chunks per interval', chunksPerInterval],
+        ['interval', intervalMs],
+      ] as const) {
+        if (!Number.isSafeInteger(value) || value < 1) {
+          throw new Error('fixture: agentic turn ' + label + ' must be a positive safe integer')
+        }
+      }
+      if (activeAgenticTurnStorm?.emitting === true) {
+        throw new Error('fixture: agentic turn storm already running')
+      }
+
+      const sessionId = sid(id)
+      let turn = nextTurn.get(sessionId) ?? 0
+      for (const event of logOf(sessionId)) {
+        const candidate = (event as unknown as { data?: { turn?: unknown } }).data?.turn
+        if (typeof candidate === 'number') turn = Math.max(turn, candidate + 1)
+      }
+      nextTurn.set(sessionId, turn + 1)
+      const marker = 'AGENTIC_STRESS_COMPLETE:' + String(turn) + ':' + String(steps)
+      // A tool call id is opaque on the wire; the log's own samples mint plain strings.
+      const callIdOf = (step: number): string => 'fx-agentic-' + String(turn) + '-' + String(step)
+      const state: AgenticTurnStormState = {
+        sessionId: id,
+        steps,
+        chunksPerStep,
+        chunksPerInterval,
+        intervalMs,
+        step: 0,
+        emittedInStep: 0,
+        emitted: 0,
+        marker,
+        emitting: true,
+      }
+      activeAgenticTurnStorm = state
+
+      setRunning(sessionId, true)
+      append(sessionId, { type: 'turn/start', data: { turn, trigger: { kind: 'message', source: { kind: 'user' } } } })
+      append(sessionId, {
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: userMessage(text('Agentic turn stress: ' + String(steps) + ' steps.')),
+      })
+      append(sessionId, { type: 'step/start', data: { turn, step: 0 } })
+      append(sessionId, {
+        type: 'assistant/chunk',
+        data: { turn, step: 0, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+      })
+
+      const emitChunk = (step: number, index: number): void => {
+        const last = step === steps - 1 && index === chunksPerStep - 1
+        append(sessionId, {
+          type: 'assistant/chunk',
+          data: {
+            turn,
+            step,
+            chunk: {
+              type: 'reasoning-delta',
+              index: 0,
+              text: last ? '\n' + marker : index % 32 === 31 ? 'reasoning\n' : 'reasoning',
+            },
+          },
+        })
+      }
+      const closeStep = (step: number): void => {
+        append(sessionId, {
+          type: 'assistant/chunk',
+          data: { turn, step, chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'step ' + String(step) } } },
+        })
+        const callId = callIdOf(step)
+        const args = JSON.stringify({ command: 'echo step ' + String(step), description: 'Synthetic step tool' })
+        append(sessionId, {
+          type: 'assistant/message',
+          surfaceOp: 'append',
+          data: {
+            turn,
+            step,
+            message: assistantMessage([{ type: 'tool-call', id: callId, name: 'bash', arguments: args } as ContentBlock]),
+          },
+        })
+        append(sessionId, { type: 'tool/call', data: { turn, step, callId, name: 'bash', arguments: args } })
+        append(sessionId, {
+          type: 'tool/result',
+          surfaceOp: 'append',
+          data: { turn, step, message: toolResultMessage(callId, text('step ' + String(step) + ' done'), false) },
+        })
+        append(sessionId, { type: 'step/end', data: { turn, step } })
+      }
+
+      const pump = (): void => {
+        let budget = chunksPerInterval
+        while (budget > 0 && state.step < steps) {
+          const remaining = chunksPerStep - state.emittedInStep
+          const take = Math.min(budget, remaining)
+          for (let index = 0; index < take; index += 1) {
+            emitChunk(state.step, state.emittedInStep + index)
+          }
+          state.emittedInStep += take
+          state.emitted += take
+          budget -= take
+          if (state.emittedInStep >= chunksPerStep) {
+            closeStep(state.step)
+            state.emittedInStep = 0
+            state.step += 1
+            if (state.step < steps) {
+              append(sessionId, { type: 'step/start', data: { turn, step: state.step } })
+              append(sessionId, {
+                type: 'assistant/chunk',
+                data: { turn, step: state.step, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+              })
+            }
+          }
+        }
+        if (state.step >= steps) {
+          append(sessionId, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+          setRunning(sessionId, false)
+          state.emitting = false
+          return
+        }
+        setTimeout(pump, intervalMs)
+      }
+      setTimeout(pump, 0)
+      return marker
+    },
+    /** Return a copy so browser probes cannot mutate the active producer. */
+    agenticTurnStormState(): AgenticTurnStormState | null {
+      return activeAgenticTurnStorm === null ? null : { ...activeAgenticTurnStorm }
     },
     /** Open one failed model step whose partial remains visible until llm/retry arrives. */
     beginModelRetry(id: string): void {
@@ -3057,7 +3250,7 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
       }
     },
   }
-  return { api, rpc }
+  return { api, rpc, counters }
 }
 
 /**
@@ -3071,12 +3264,15 @@ export class FixtureApiClient extends AbstractApiClient {
   private readonly api: ApiProxy
   /** Generic Remote caller backed by the same in-memory state as the legacy fixture API. */
   readonly rpc: ClientConnectionRpc
+  /** Delivery counters shared with the fixture's timing hooks. */
+  private readonly counters: { muxFrames: number }
 
   constructor() {
     super()
     const world = createFixtureWorld(fixtureOptionsFromLocation())
     this.api = world.api
     this.rpc = world.rpc
+    this.counters = world.counters
   }
 
   protected doFetch(): Promise<Response> {
@@ -3170,7 +3366,7 @@ export class FixtureApiClient extends AbstractApiClient {
     signal: AbortSignal,
     onOpen?: () => void,
   ): AsyncIterable<RpcRequest<MuxFrame>> {
-    return this.tapStream(this.api.events.mux(rpcRequest(payload), signal), onOpen)
+    return this.tapStream(this.api.events.mux(rpcRequest(payload), signal), onOpen, this.counters)
   }
 
   protected override openHost(
@@ -3184,6 +3380,7 @@ export class FixtureApiClient extends AbstractApiClient {
   private async *tapStream<F extends MuxFrame | HostFrame>(
     stream: AsyncIterable<RpcRequest<F>>,
     onOpen?: () => void,
+    counters?: { muxFrames: number },
   ): AsyncGenerator<RpcRequest<F>> {
     // No HTTP here: the in-memory stream is established the moment iteration starts (mirrors
     // readSse firing onOpen after response headers, before any frame).
@@ -3191,6 +3388,7 @@ export class FixtureApiClient extends AbstractApiClient {
     for await (const envelope of stream) {
       const full: ServerRequest = { type: 'server-request', rpcId: envelope.rpcId, method: envelope.payload.type, payload: envelope.payload }
       this.onEnvelope(full)
+      if (counters !== undefined) counters.muxFrames += 1
       yield envelope
     }
   }
@@ -3217,5 +3415,30 @@ function fixtureOptionsFromLocation(): FixtureOptions {
     failWorkspaceAttach: query.get('fixtureAttach') === 'fail',
     dropSessionCreateResponse: query.get('fixtureSessionCreate') === 'drop-response',
     createFrameOrder: query.get('fixtureFrames') === 'workspace-first' ? 'workspace-first' : 'session-first',
+    ...sidebarSessionsSpread(sidebarSessionsOption(query.get('fixtureSessions'))),
   }
+}
+
+/**
+ * Spread the optional bulk-session count only when the query supplied one.
+ * @param count - validated count, or undefined when absent.
+ * @returns an empty object or a one-key patch.
+ */
+function sidebarSessionsSpread(count: number | undefined): { sidebarSessions?: number } {
+  return count === undefined ? {} : { sidebarSessions: count }
+}
+
+/**
+ * Parse the bulk sidebar-session count.
+ * @param raw - query value, when present.
+ * @returns a validated count, or undefined when the parameter is absent.
+ * @throws when the value is not a non-negative safe integer.
+ */
+function sidebarSessionsOption(raw: string | null): number | undefined {
+  if (raw === null || raw === '') return undefined
+  const count = Number(raw)
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error('fixture: fixtureSessions must be a non-negative safe integer')
+  }
+  return count
 }

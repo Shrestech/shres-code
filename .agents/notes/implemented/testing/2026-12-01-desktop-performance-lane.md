@@ -14,6 +14,7 @@ Deterministic load arrives two keyless ways:
 
 - **The client fixture transport.** `packages/client/connection` swaps its whole API client for an in-browser fake host when the page URL carries `?fixture`; `window.__fxTiming.startReasoningChunkStorm` then paces reasoning deltas through the same renderer the production transport feeds. The shell always loads `shres-app://app/index.html`, so the lane appends the query through the main process (`BrowserWindow.loadURL`), which also keeps the boot graph, the modules, and every plugin real.
 - **The fixture's scripted history** (`fx-alpha`, 75 pageable turns, plus its child session) for the switch-back: expand to the full history with `Load earlier`, open the child, then reopen the long session and time the restore.
+- **Two fixture producers** added for the streaming scenarios, on the same `__fxTiming` backdoor the web stress lane uses: `fixtureSessions=N` lists N untitled bulk sessions under the fixture Workspace, and `startAgenticTurnStorm` opens one turn whose steps each close with a tool round. A mux-frame counter in the fixture's stream tap reports the frames the client actually consumed, so frames per second is a delivery rate, not a production rate.
 
 Start phases still measure real work: the Electron main process, the host child over its framed pipes, and the client boot that fetches the boot graph and every plugin bundle through `shres-app://`. The lane measures four things:
 
@@ -23,6 +24,8 @@ Start phases still measure real work: the Electron main process, the host child 
 | Foreground storm | 20,000 chunks at 128 per 16 ms: lines/s, long tasks over 50 ms (count, total, max, p95), heartbeat lateness, page errors |
 | Hidden storm | the same pacing with the window minimized: the same numbers plus `document.visibilityState` |
 | History restore | the fixture's 75-turn history expanded through `Load earlier`, a click on the sibling session row, and the time to reopen the expanded history, with a flag reporting whether the click actually moved the conversation |
+| Session-list storm | 1,000 sidebar rows (`?fixture&fixtureSessions=1000`) while one **non-current** session streams ~40,000 frames over 10 s and the open session stays idle: CDP `ScriptDuration`/`TaskDuration` deltas, delivered mux frames per second, long tasks, JS heap start/end |
+| Agentic turn | one turn of 60 steps × 200 reasoning chunks with a bash tool round closing every step: total script/task time, a `ScriptDuration` delta sampled at each step boundary, long tasks, heap growth |
 
 ## Alternatives considered
 
@@ -43,6 +46,12 @@ The lane costs wall clock: each scenario launches Electron, the generated develo
 Two environment facts the lane must own, both now recorded in `apps/desktop/README.md`: the child environment strips every inherited `ELECTRON_*` variable (an ambient `ELECTRON_RUN_AS_NODE=1` turns the Electron binary into plain Node and the launch dies before a window exists), and the generated development project must live inside `apps/desktop/.desktop-build/` so that plugin rows declared beyond the hoisted link set resolve through the ordinary parent-directory `node_modules` walk.
 
 The fixture transport produces frames inside the renderer, so the hidden-window scenario measures renderer cost only and cannot prove the host pipe's overflow behavior. Hiding the window also does not flip `document.visibilityState` in this Electron build: the first baseline measured `isVisible()` false with `document.visibilityState` still `visible` and lines per second unchanged, so the lane reports both facts instead of assuming a throttled run.
+
+## Measured baselines
+
+On the macOS arm64 development host (Electron 44.4.0, Node 26.5.0), from one full run: a 1,000-row sidebar with a non-current session streaming 40,006 frames over 10.0 s cost 94.7 ms of renderer script against 741.9 ms of task time (12.8 % script share), 1.1 ms of layout and 138.6 ms of style recalculation, no long tasks, and +5.2 MB of JS heap. The list itself stays cheap because the sidebar virtualizes: the document held 7 rows for 1,000 sessions, so the sidebar's own cost is invisible to this measurement and the streaming projection fold dominates the task time.
+
+One 60-step agentic turn streaming 12,000 chunks over 10.4 s cost 1,661.6 ms of script and 3,423.1 ms of task time, 181.0 ms of layout, 162.5 ms of style recalculation, and +10.0 MB of heap, with no long tasks. Per-step script deltas were 21.9–46.0 ms (mean 27.7 ms), highest on the first step and flat afterwards, and they sum to the total, so step-boundary work is not a separate spike. The record's `markerRendered` is false in this run: the closing marker lives in the last step's reasoning row, which renders collapsed, so turn completion is proven by the producer's own state and the delivered frame count instead.
 
 ## Deferred
 
