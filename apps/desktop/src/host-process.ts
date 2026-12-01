@@ -169,6 +169,8 @@ export class DesktopHostProcess {
    * @param inspectPort - optional loopback inspector port for workspace development.
    * @param environment - child environment; Node resolution and desktop-shell overrides are removed.
    * @param onFailure - receives the first fatal child or transport failure and redacted lifecycle facts, including after readiness.
+   * @param compileCacheDir - the shell-owned V8 compile-cache directory the child runs
+   * with; omitted leaves the child's cache to the inherited environment.
    */
   constructor(
     private readonly executable: string | undefined,
@@ -177,6 +179,7 @@ export class DesktopHostProcess {
     private readonly inspectPort?: number,
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly onFailure?: (error: Error, details: DesktopHostFailureDetails) => void,
+    private readonly compileCacheDir?: string,
   ) {}
 
   /**
@@ -199,6 +202,11 @@ export class DesktopHostProcess {
           name !== 'NODE_OPTIONS' && name !== 'NODE_PATH' && !/^SHRES_DESKTOP_/u.test(name) && !/^(?:npm|pnpm|corepack)_/iu.test(name)
         ))),
         ELECTRON_RUN_AS_NODE: '1',
+        // Node reads the cache directory before the entry module exists, so a
+        // cache enabled from inside the entry misses the composition's own
+        // import graph. The shell-owned directory is an explicit path, never
+        // Node's default temporary location.
+        ...this.compileCacheDir === undefined ? {} : { NODE_COMPILE_CACHE: this.compileCacheDir },
       },
       stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe', 'ipc'],
     })

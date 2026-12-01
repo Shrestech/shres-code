@@ -25,10 +25,11 @@ function pwshAvailable(): boolean {
   return spawnSync(resolvePwshPath(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '$true'], { encoding: 'utf8' }).status === 0
 }
 
-function runRunner(args: string[], timeoutMs = 30_000) {
+function runRunner(args: string[], timeoutMs = 30_000, env?: NodeJS.ProcessEnv) {
   return spawnSync(process.execPath, ['--import', 'tsx/esm', runnerEntry, ...args], {
     timeout: timeoutMs,
     encoding: 'utf8',
+    ...env === undefined ? {} : { env },
   })
 }
 
@@ -200,6 +201,27 @@ describe.skipIf(!isWin32 || !pwshAvailable())('windows-acl runner', () => {
       grant.dispose()
       rmSync(privateTemp, { recursive: true, force: true })
     }
+  }, 30_000)
+
+  it('does not hand its own launch variables to the confined command', () => {
+    // The seam launches this runner with ELECTRON_RUN_AS_NODE (and possibly a
+    // compile-cache directory), and the child inherits the runner's
+    // environment block: neither may reach a sandboxed command.
+    const probe = [
+      "'RUN-AS-NODE: ' + ($env:ELECTRON_RUN_AS_NODE ?? '<unset>');",
+      "'NODE-COMPILE-CACHE: ' + ($env:NODE_COMPILE_CACHE ?? '<unset>')",
+    ].join('')
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'read-only',
+      '--', 'pwsh', '/NoLogo', '/NonInteractive', '/NoProfile', '/Command', probe,
+    ], 30_000, {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_COMPILE_CACHE: join(scratchRoot, 'host-compile-cache'),
+    })
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    expect(result.stdout).toContain('RUN-AS-NODE: <unset>')
+    expect(result.stdout).toContain('NODE-COMPILE-CACHE: <unset>')
   }, 30_000)
 
   it('temp capabilities isolate sibling sessions that share one workspace SID', () => {

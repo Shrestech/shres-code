@@ -145,6 +145,48 @@ function shortHash(input: string | Buffer): string {
   return createHash('sha1').update(input).digest('hex').slice(0, 12)
 }
 
+/**
+ * Cache lifetime for a bundle URL whose `rev` matches the bytes served. The URL
+ * is content-addressed — a rebuilt bundle keeps its old rev only in URLs the
+ * previous page already dropped — so the browser may keep it, and the V8 code
+ * cache entry keyed on it, until the next launch.
+ */
+const ADDRESSED_BUNDLE_CACHE = 'public, max-age=31536000, immutable'
+
+/** Response cache metadata for one bundle body. */
+interface BundleCache {
+  /** Strong validator: the body's own content hash. */
+  readonly etag: string
+  /** `immutable` when the request's `rev` names this body, else revalidate-always. */
+  readonly cacheControl: string
+  /** Whether the request's `if-none-match` already holds this body. */
+  readonly notModified: boolean
+}
+
+/**
+ * Derive one bundle response's validators. The rev a page requests comes from
+ * the boot graph, so a match proves the URL names these bytes; anything else
+ * keeps the revalidate-always policy.
+ * @param body - the bundle bytes about to be served.
+ * @param requestedRev - the request's `rev` query parameter, when present.
+ * @param ifNoneMatch - the request's `if-none-match` header, when present.
+ * @returns the validators and whether the body may be omitted.
+ */
+function bundleCache(body: Buffer, requestedRev: string | null, ifNoneMatch: string | null): BundleCache {
+  const rev = shortHash(body)
+  const etag = `"${rev}"`
+  return {
+    etag,
+    cacheControl: requestedRev === rev ? ADDRESSED_BUNDLE_CACHE : 'no-cache',
+    notModified: ifNoneMatch === etag,
+  }
+}
+
+/** First value of a repeated request header. */
+function headerValue(value: string | string[] | undefined): string | null {
+  return Array.isArray(value) ? value[0] ?? null : value ?? null
+}
+
 /** Graph row for one bundle rev (url carries the rev as its cache-busting query). */
 function graphRow(id: string, rev: string, injectEdges: string[] | undefined, immediately: boolean): WebBootEntry {
   return {
@@ -456,7 +498,8 @@ export class ClientModuleRegistry extends Service {
       return
     }
     /* v8 ignore next -- `?? '/'` arm: node:http always sets url on server requests. */
-    const pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname)
+    const url = new URL(req.url ?? '/', 'http://x')
+    const pathname = decodeURIComponent(url.pathname)
     // The id may contain a scope slash. Anything else under /plugins (including
     // /plugins/events when the HMR row is absent) is an unknown resource.
     const prefix = '/plugins/'
@@ -475,11 +518,13 @@ export class ClientModuleRegistry extends Service {
     }
     try {
       const body = await readFile(path)
-      res.writeHead(200, {
+      const cache = bundleCache(body, url.searchParams.get('rev'), headerValue(req.headers['if-none-match']))
+      res.writeHead(cache.notModified ? 304 : 200, {
         'content-type': isSourceMap ? 'application/json; charset=utf-8' : 'text/javascript; charset=utf-8',
-        'cache-control': 'no-cache',
+        'cache-control': cache.cacheControl,
+        etag: cache.etag,
       })
-      res.end(body)
+      res.end(cache.notModified ? undefined : body)
     } catch {
       // Registered but unreadable (bundle not built yet): loud 404 beats a silent SPA-fallback HTML page.
       res.writeHead(404)
@@ -492,11 +537,14 @@ export class ClientModuleRegistry extends Service {
    * a carrier that owns dispatch (the desktop host's pipes) forwards the
    * request here instead of a mounted route.
    * @param request - the forwarded bundle request.
-   * @returns 405 for non-GET/HEAD, 404 for unknown ids, else the bundle bytes.
+   * @returns 405 for non-GET/HEAD, 404 for unknown ids, an empty 304 when the
+   * request's validator already holds the body, else the bundle bytes with their
+   * cache validators.
    */
   async fetchBundle(request: Request): Promise<Response> {
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 })
-    const pathname = decodeURIComponent(new URL(request.url).pathname)
+    const url = new URL(request.url)
+    const pathname = decodeURIComponent(url.pathname)
     const prefix = '/plugins/'
     const mapSuffix = '/client.js.map'
     const bundleSuffix = '/client.js'
@@ -509,10 +557,13 @@ export class ClientModuleRegistry extends Service {
     if (path === undefined) return new Response(null, { status: 404 })
     try {
       const body = await readFile(path)
-      return new Response(request.method === 'HEAD' ? null : body, {
+      const cache = bundleCache(body, url.searchParams.get('rev'), request.headers.get('if-none-match'))
+      return new Response(cache.notModified || request.method === 'HEAD' ? null : body, {
+        status: cache.notModified ? 304 : 200,
         headers: {
           'content-type': isSourceMap ? 'application/json; charset=utf-8' : 'text/javascript; charset=utf-8',
-          'cache-control': 'no-cache',
+          'cache-control': cache.cacheControl,
+          etag: cache.etag,
         },
       })
     } catch {

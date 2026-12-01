@@ -153,6 +153,26 @@ function onRequestFrame(frame) {
     } finally { await host.stop() }
   })
 
+  it('gives the child the shell-owned compile-cache directory over any inherited one', async () => {
+    const project = projectWithHost(`
+ready('compile-cache')
+function onRequestFrame(frame) {
+  if (frame.type !== 1) return
+  responseStart(frame.streamId)
+  responseData(frame.streamId, JSON.stringify({ cache: process.env.NODE_COMPILE_CACHE ?? null }))
+  responseEnd(frame.streamId)
+}
+`)
+    const cache = join(project, 'host-compile-cache')
+    const host = new DesktopHostProcess(process.execPath, project, project, undefined, {
+      ...process.env, NODE_COMPILE_CACHE: '/inherited/must-not-reach-the-child',
+    }, undefined, cache)
+    try {
+      const response = await host.fetch(new Request('shres-app://app/compile-cache'))
+      await expect(response.json()).resolves.toEqual({ cache })
+    } finally { await host.stop() }
+  })
+
   it('carries raw request and response bytes and shuts the child down cleanly', async () => {
     const project = projectWithHost(`
 const bodies = new Map()

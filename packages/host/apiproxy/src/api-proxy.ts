@@ -5,6 +5,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, open, realpath, stat } from 'node:fs/promises'
+import { serverRequestBytes } from './server-request.ts'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import type { Context } from '@shres-code/cordis'
 import { provideModelSelection, selectionInForce } from '@shres-code/shres-code-agent'
@@ -612,17 +613,6 @@ class FrameQueue<F> {
     this.cleanup = undefined
     cleanup()
   }
-}
-
-/** Count the full server-request JSON envelope plus the desktop NDJSON newline. */
-function serverRequestBytes(frame: RpcRequest<MuxFrame | HostFrame>): number {
-  const envelope = {
-    type: 'server-request' as const,
-    rpcId: frame.rpcId,
-    method: frame.payload.type,
-    payload: frame.payload,
-  }
-  return Buffer.byteLength(JSON.stringify(envelope), 'utf8') + 1
 }
 
 /**

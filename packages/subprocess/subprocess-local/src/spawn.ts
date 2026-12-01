@@ -14,6 +14,7 @@ import { closeSync, mkdtempSync, openSync, unlinkSync, writeSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleepMs } from 'node:timers/promises'
+import { nodeScriptInvocation } from '@shres-code/shres-code-native-command'
 import { scrubbedParentEnv } from '@shres-code/shres-code-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@shres-code/shres-code-timeout'
 import type {
@@ -346,8 +347,12 @@ export function spawnSubprocess(spec: SubprocessSpawnSpec, internals: SpawnInter
   const errMode = spec.stdio.stderr
   const stdinMode = spec.stdio.stdin
 
-  const env = childEnv(spec.env)
-  const child = spawn(program, args, {
+  // A child whose executable IS this process's own runtime re-enters it: under
+  // the packaged Electron application that binary needs Node mode, and the
+  // desktop host deliberately does not carry the variable in its environment.
+  const invocation = nodeScriptInvocation({ command: program, environment: childEnv(spec.env) })
+  const env = invocation.env
+  const child = spawn(invocation.command, args, {
     cwd: spec.cwd,
     env,
     stdio: [

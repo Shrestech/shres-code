@@ -42,6 +42,7 @@
     "@shres-code/cordis": "workspace:^"
   },
   "dependencies": {
+    "@shres-code/shres-code-native-command": "workspace:^",
     "node-pty": "^1.1.0"
   },
   "devDependencies": {

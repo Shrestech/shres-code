@@ -30,6 +30,7 @@
     "@shres-code/shres-code-host-directory-picker-native": "workspace:^",
     "@shres-code/shres-code-host-webserver": "workspace:^",
     "@shres-code/shres-code-launch-environment": "workspace:^",
+    "@shres-code/shres-code-native-command": "workspace:^",
     "@shres-code/shres-code-web-frontend": "workspace:^"
   }
 }

@@ -42,6 +42,7 @@
     "@shres-code/cordis": "workspace:^"
   },
   "dependencies": {
+    "@shres-code/shres-code-native-command": "workspace:^",
     "koffi": "^3.1.2"
   },
   "devDependencies": {

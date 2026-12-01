@@ -40,9 +40,10 @@
     "@shres-code/cordis": "workspace:^"
   },
   "dependencies": {
-    "@shres-code/shres-code-sandbox-windows-acl": "workspace:^",
     "@shres-code/node-addon-landlock-run": "workspace:^",
-    "@shres-code/schemastery": "workspace:^"
+    "@shres-code/schemastery": "workspace:^",
+    "@shres-code/shres-code-native-command": "workspace:^",
+    "@shres-code/shres-code-sandbox-windows-acl": "workspace:^"
   },
   "devDependencies": {
     "@shres-code/shres-code-home-paths": "workspace:^",

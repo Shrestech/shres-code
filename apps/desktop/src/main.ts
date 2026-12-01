@@ -182,6 +182,9 @@ async function main(): Promise<void> {
   let starting: Promise<void> | undefined
   let hostAppVersion: string | undefined
   let suppressHostFailureDiagnostics = false
+  // The host child owns no user data of its own; V8 code data for the
+  // composition it loads belongs beside this shell's own per-user state.
+  const hostCompileCacheDir = join(app.getPath('userData'), 'host-compile-cache')
   const diagnostics = new DesktopDiagnostics({
     logDir: app.getPath('logs'),
     appVersion: app.getVersion(),
@@ -259,6 +262,7 @@ async function main(): Promise<void> {
           }
           void showStartupError(error).catch((failure: unknown) => { console.error(failure) })
         },
+        hostCompileCacheDir,
       )
       host = child
       const ready = await child.start()

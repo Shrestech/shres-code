@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context, type Fiber } from '@shres-code/cordis'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WebServer, WebRoute } from '@shres-code/shres-code-host-webserver'
 import { ClientModuleRegistry } from '../src/index.ts'
 
@@ -140,13 +140,15 @@ describe('client bundle activation', () => {
     await route.handler({
       method: 'GET',
       url: `/plugins/${packageName}/client.js.map`,
-    } as IncomingMessage, response)
+      headers: {},
+    } as unknown as IncomingMessage, response)
 
     expect(status).toBe(200)
-    expect(headers).toEqual({
+    expect(headers).toMatchObject({
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-cache',
     })
+    expect(headers?.etag).toMatch(/^"[0-9a-f]{12}"$/u)
     expect(body).toBe(map)
   })
 
@@ -187,5 +189,125 @@ describe('client bundle activation', () => {
     release()
     await vi.waitFor(() => { expect(awaitCalls).toBe(1) })
     expect(service.graph().entries).toEqual([])
+  })
+})
+
+/** Minimal ServerResponse capture for the bundle route. */
+function captureResponse(): { res: ServerResponse; read(): { status: number; headers: Record<string, string>; body: string } } {
+  const state = { status: 0, headers: {} as Record<string, string>, body: '' }
+  const response = {
+    writeHead(status: number, headers?: Record<string, string>) {
+      state.status = status
+      state.headers = headers ?? {}
+      return response
+    },
+    end(chunk?: Uint8Array) {
+      state.body = chunk === undefined ? '' : Buffer.from(chunk).toString('utf8')
+      return response
+    },
+  }
+  return { res: response as unknown as ServerResponse, read: () => state }
+}
+
+describe('client bundle caching', () => {
+  const packageName = '@fixture/bundle-cache'
+  const body = 'module.exports = {}\n'
+  let service: ClientModuleRegistry
+  let route: WebRoute
+  let rev: string
+
+  beforeEach(() => {
+    const clientPath = writePackage(packageName)
+    mkdirSync(dirname(clientPath), { recursive: true })
+    writeFileSync(clientPath, body)
+    const built = constructWithRoute([packageName])
+    service = built.service
+    route = built.route
+    const entry = service.graph().entries[0]
+    if (entry === undefined) throw new Error('fixture bundle did not compose')
+    rev = entry.rev
+  })
+
+  it('keeps a rev-addressed bundle URL immutable and revalidates a stale one', async () => {
+    const addressed = captureResponse()
+    await route.handler({
+      method: 'GET',
+      url: `/plugins/${packageName}/client.js?rev=${rev}`,
+      headers: {},
+    } as unknown as IncomingMessage, addressed.res)
+    expect(addressed.read().status).toBe(200)
+    expect(addressed.read().body).toBe(body)
+    expect(addressed.read().headers['cache-control']).toBe('public, max-age=31536000, immutable')
+    expect(addressed.read().headers.etag).toBe(`"${rev}"`)
+
+    const stale = captureResponse()
+    await route.handler({
+      method: 'GET',
+      url: `/plugins/${packageName}/client.js?rev=stale`,
+      headers: {},
+    } as unknown as IncomingMessage, stale.res)
+    expect(stale.read().headers['cache-control']).toBe('no-cache')
+    expect(stale.read().body).toBe(body)
+  })
+
+  it('serves the body for a repeated or unknown validator header', async () => {
+    const empty = captureResponse()
+    await route.handler({
+      method: 'GET',
+      url: `/plugins/${packageName}/client.js?rev=${rev}`,
+      headers: { 'if-none-match': [] },
+    } as unknown as IncomingMessage, empty.res)
+    expect(empty.read().status).toBe(200)
+    expect(empty.read().body).toBe(body)
+
+    const other = captureResponse()
+    await route.handler({
+      method: 'GET',
+      url: `/plugins/${packageName}/client.js?rev=${rev}`,
+      headers: { 'if-none-match': '"000000000000"' },
+    } as unknown as IncomingMessage, other.res)
+    expect(other.read().status).toBe(200)
+    expect(other.read().body).toBe(body)
+  })
+
+  it('answers a matching if-none-match with an empty 304', async () => {
+    const revalidated = captureResponse()
+    await route.handler({
+      method: 'GET',
+      url: `/plugins/${packageName}/client.js?rev=${rev}`,
+      headers: { 'if-none-match': [`"${rev}"`] },
+    } as unknown as IncomingMessage, revalidated.res)
+    expect(revalidated.read().status).toBe(304)
+    expect(revalidated.read().body).toBe('')
+    expect(revalidated.read().headers.etag).toBe(`"${rev}"`)
+  })
+
+  it('serves the same validators through the carrier-agnostic fetchBundle face', async () => {
+    const fresh = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js?rev=${rev}`))
+    expect(fresh.status).toBe(200)
+    expect(fresh.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(await fresh.text()).toBe(body)
+
+    const revalidated = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js?rev=${rev}`, {
+      headers: { 'if-none-match': `"${rev}"` },
+    }))
+    expect(revalidated.status).toBe(304)
+    expect(await revalidated.text()).toBe('')
+
+    const head = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js`, { method: 'HEAD' }))
+    expect(head.status).toBe(200)
+    expect(head.headers.get('cache-control')).toBe('no-cache')
+    expect(await head.text()).toBe('')
+
+    // A carrier that asks without a validator always gets the bytes: a 304 is
+    // only ever the answer to a request that already holds this body.
+    const unvalidated = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js`))
+    expect(unvalidated.status).toBe(200)
+    expect(await unvalidated.text()).toBe(body)
+    const stale = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js`, {
+      headers: { 'if-none-match': '"000000000000"' },
+    }))
+    expect(stale.status).toBe(200)
+    expect(await stale.text()).toBe(body)
   })
 })

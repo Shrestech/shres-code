@@ -9,6 +9,7 @@
 
 import { spawn, type StdioOptions } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { nodeScriptInvocation } from '@shres-code/shres-code-native-command'
 import type { Win32DialogWorkerData } from './win32-dialog-worker.ts'
 
 /**
@@ -21,13 +22,16 @@ import type { Win32DialogWorkerData } from './win32-dialog-worker.ts'
  * @returns the spawned child process.
  */
 export function spawnDialogWorker(data: Win32DialogWorkerData): ReturnType<typeof spawn> {
-  const env = { ...process.env, SHRES_DIALOG_TITLE: data.title }
+  // This child re-enters the runtime that launched the host: under the packaged
+  // Electron application that binary only runs a script in Node mode, which the
+  // host removed from its own environment.
+  const invocation = nodeScriptInvocation({ environment: { ...process.env, SHRES_DIALOG_TITLE: data.title } })
   const stdio: StdioOptions = ['ignore', 'inherit', 'inherit', 'ipc']
   /* v8 ignore next 3 -- the built-output arm: tests always run unbuilt (src/) */
   if (!import.meta.url.endsWith('.ts')) {
-    return spawn(process.execPath, [fileURLToPath(new URL('./worker.cjs', import.meta.url))], { env, stdio, windowsHide: true })
+    return spawn(invocation.command, [fileURLToPath(new URL('./worker.cjs', import.meta.url))], { env: invocation.env, stdio, windowsHide: true })
   }
-  return spawn(process.execPath, ['--import', import.meta.resolve('tsx/esm'), fileURLToPath(new URL('./win32-dialog-worker.ts', import.meta.url))], { env, stdio, windowsHide: true })
+  return spawn(invocation.command, ['--import', import.meta.resolve('tsx/esm'), fileURLToPath(new URL('./win32-dialog-worker.ts', import.meta.url))], { env: invocation.env, stdio, windowsHide: true })
 }
 
 export { closeThreadWindows } from './win32-dialog-bindings.ts'
