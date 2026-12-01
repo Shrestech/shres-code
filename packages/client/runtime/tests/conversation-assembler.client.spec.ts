@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SessionEvent } from '@shres-code/shres-code-session/types'
 import { ConversationNodeAssembler } from '../src/client/sessions/conversation-assembler.ts'
+import { conversationContextKey } from '../src/client/contract/conversation.ts'
 import type {
   ConversationEventInput, ConversationMatch, ConversationNodeContext,
   ConversationNodeDefinition, ConversationViewDefinition, ConversationViewNode,
@@ -93,6 +94,14 @@ function at(seq: number, type: string, data: unknown): SessionEvent {
 
 function input(event: SessionEvent): ConversationEventInput {
   return { event, view: undefined }
+}
+
+function chunkInput(seq: number, turn: number, step: number): ConversationEventInput {
+  return input(at(seq, 'assistant/chunk', {
+    turn,
+    step,
+    chunk: { type: 'text-delta', index: 0, text: 'a' },
+  }))
 }
 
 function chatSnapshot(assembler: ConversationNodeAssembler): TestSnapshot | undefined {
@@ -1131,5 +1140,361 @@ describe('ConversationNodeAssembler', () => {
     )).toThrow(/received more than one start Match/)
     assembler.flush()
     expect([...chatSnapshot(assembler)?.nodes.values() ?? []][0]?.data).toBe(1)
+  })
+})
+
+describe('ConversationNodeAssembler step boundaries', () => {
+  const STEPS = 20
+  const CHUNKS = 40
+
+  function stepId(turn: number, step: number): string {
+    return `${turn}:${step}`
+  }
+
+  /**
+   * Stream a Turn of `STEPS` Steps with `CHUNKS` deltas each, flushing once per
+   * Step, and return the Assembler with every delta already appended.
+   */
+  function streamTurn(
+    assembler: ConversationNodeAssembler,
+    turn: number,
+    steps = STEPS,
+  ): ConversationNodeAssembler {
+    let seq = 1
+    assembler.replaceWindow([input(at(seq++, 'turn/start', { turn }))], false)
+    assembler.flush()
+    for (let step = 0; step < steps; step++) {
+      assembler.append(input(at(seq++, 'step/start', { turn, step })))
+      for (let chunk = 0; chunk < CHUNKS; chunk++) {
+        assembler.append(chunkInput(seq++, turn, step))
+      }
+      assembler.append(input(at(seq++, 'step/end', { turn, step })))
+      assembler.flush()
+    }
+    return assembler
+  }
+
+  it('keys step-boundary work to the changed Step rather than the whole Turn', () => {
+    const builds = new Map<string, number>()
+    const definition: ConversationNodeDefinition<readonly string[]> = {
+      kind: 'step-stream',
+      target: 'chat',
+      locationUpdates: 'project',
+      match: (event) => {
+        if (event.type === 'step/start') return { id: stepId(event.data.turn, event.data.step), role: 'start' }
+        if (event.type === 'assistant/chunk') return { id: stepId(event.data.turn, event.data.step), role: 'update' }
+        return null
+      },
+      start: () => [],
+      update: (context, match) => match.event.type === 'assistant/chunk'
+        ? [...context.state, 'a']
+        : context.state,
+      buildViewNode: (context) => {
+        builds.set(context.id, (builds.get(context.id) ?? 0) + 1)
+        // A Definition that allocates its rendered value on every build, as a
+        // settled Assistant re-deriving its blocks from the final message does.
+        return node(context, [...context.state ?? []])
+      },
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    let seq = 1
+    assembler.replaceWindow([input(at(seq++, 'turn/start', { turn: 1 }))], false)
+    assembler.flush()
+
+    assembler.append(input(at(seq++, 'step/start', { turn: 1, step: 0 })))
+    for (let chunk = 0; chunk < CHUNKS; chunk++) assembler.append(chunkInput(seq++, 1, 0))
+    assembler.append(input(at(seq++, 'step/end', { turn: 1, step: 0 })))
+    assembler.flush()
+    const firstKey = conversationContextKey('step-stream', stepId(1, 0))
+    const firstNode = chatSnapshot(assembler)?.nodes.get(firstKey)
+
+    for (let step = 1; step < STEPS; step++) {
+      assembler.append(input(at(seq++, 'step/start', { turn: 1, step })))
+      for (let chunk = 0; chunk < CHUNKS; chunk++) assembler.append(chunkInput(seq++, 1, step))
+      assembler.append(input(at(seq++, 'step/end', { turn: 1, step })))
+      assembler.flush()
+    }
+
+    const settled = chatSnapshot(assembler)
+    expect(settled?.nodes.get(firstKey)).toBe(firstNode)
+    const totalBuilds = [...builds.values()].reduce((sum, count) => sum + count, 0)
+    expect(totalBuilds).toBeLessThanOrEqual(STEPS * 2)
+
+    assembler.append(input(at(seq++, 'turn/end', { turn: 1 })))
+    assembler.flush()
+
+    expect(chatSnapshot(assembler)?.nodes.get(firstKey)).not.toBe(firstNode)
+  })
+
+  it('leaves a settled sibling Step untouched when another Step starts', () => {
+    const starts = vi.fn((
+      _context: ConversationNodeContext<string>,
+      match: ConversationMatch,
+    ) => match.location.kind === 'step' ? match.location.step.status : 'missing')
+    const definition: ConversationNodeDefinition<string> = {
+      kind: 'step-probe',
+      target: 'chat',
+      match: event => event.type === 'step/start'
+        ? { id: stepId(event.data.turn, event.data.step), role: 'start' }
+        : null,
+      start: starts,
+      update: context => context.state,
+      buildViewNode: context => node(context, context.state),
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    const startsFor = (step: number): number => starts.mock.calls.filter(([, match]) =>
+      match.event.type === 'step/start' && match.event.data.step === step).length
+    streamTurn(assembler, 1, 2)
+    // Each Step replays once for its own closure and never for a sibling's.
+    expect(startsFor(0)).toBe(2)
+    expect(startsFor(1)).toBe(2)
+
+    assembler.append(input(at(500, 'step/start', { turn: 1, step: 2 })))
+    assembler.flush()
+
+    expect(startsFor(0)).toBe(2)
+    expect(startsFor(1)).toBe(2)
+    expect(startsFor(2)).toBe(1)
+  })
+
+  it('refreshes every Step cell of a Turn when the Turn closes', () => {
+    const definition: ConversationNodeDefinition<string> = {
+      kind: 'step-probe',
+      target: 'chat',
+      match: event => event.type === 'step/start'
+        ? { id: stepId(event.data.turn, event.data.step), role: 'start' }
+        : null,
+      start: (_context, match) => match.location.kind === 'step' ? match.location.step.status : 'missing',
+      update: context => context.state,
+      buildViewNode: context => node(context, context.state),
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    streamTurn(assembler, 1, 2)
+    const status = (step: number): unknown =>
+      chatSnapshot(assembler)?.nodes.get(conversationContextKey('step-probe', stepId(1, step)))?.data
+    expect(status(0)).toBe('closed')
+    expect(status(1)).toBe('closed')
+
+    assembler.append(input(at(500, 'step/start', { turn: 1, step: 2 })))
+    assembler.flush()
+    expect(status(2)).toBe('open')
+  })
+
+  it('retains Match objects for cells a sibling boundary did not change', () => {
+    const matchesByStep = new Map<number, ConversationMatch>()
+    const definition: ConversationNodeDefinition<number> = {
+      kind: 'match-probe',
+      target: 'chat',
+      match: (event) => {
+        if (event.type === 'step/start') return { id: stepId(event.data.turn, event.data.step), role: 'start' }
+        if (event.type === 'assistant/chunk' && event.data.step === 0) {
+          return { id: stepId(event.data.turn, event.data.step), role: 'update' }
+        }
+        return null
+      },
+      start: () => 0,
+      update: context => context.state + 1,
+      buildViewNode: (context) => {
+        const start = context.start
+        if (start !== undefined) matchesByStep.set(Number(context.id.split(':')[1]), start)
+        return node(context, context.state)
+      },
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    streamTurn(assembler, 1, 2)
+    const firstStart = matchesByStep.get(0)
+
+    assembler.append(input(at(500, 'step/start', { turn: 1, step: 2 })))
+    assembler.append(chunkInput(501, 1, 2))
+    assembler.flush()
+
+    expect(matchesByStep.get(0)).toBe(firstStart)
+  })
+})
+
+describe('ConversationNodeAssembler settled evidence', () => {
+  const CHUNKS = 5_000
+
+  interface Observed {
+    readonly id: string
+    readonly matches: number
+    readonly state: unknown
+  }
+
+  function streamDefinition(observed: Observed[], settles: boolean): ConversationNodeDefinition<number> {
+    return {
+      kind: 'settled-stream',
+      target: 'chat',
+      locationUpdates: 'project',
+      match: (event) => {
+        if (event.type === 'step/start') return { id: `${event.data.turn}:${event.data.step}`, role: 'start' }
+        if (event.type === 'assistant/chunk') return { id: `${event.data.turn}:${event.data.step}`, role: 'update' }
+        if (event.type === 'step/end') return { id: `${event.data.turn}:${event.data.step}`, role: 'update' }
+        return null
+      },
+      start: () => 0,
+      update: (context, match) => match.event.type === 'assistant/chunk'
+        ? context.state + 1
+        : context.state,
+      ...settles ? { settles: (match: ConversationMatch) => match.event.type === 'step/end' } : {},
+      buildViewNode: (context) => {
+        observed.push({ id: context.id, matches: context.matches.length, state: context.state })
+        return node(context, context.state)
+      },
+    }
+  }
+
+  function streamSettledTurn(definition: ConversationNodeDefinition<number>, steps: number): {
+    assembler: ConversationNodeAssembler
+    seq: number
+  } {
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    let seq = 1
+    assembler.replaceWindow([input(at(seq++, 'turn/start', { turn: 1 }))], false)
+    assembler.flush()
+    for (let step = 0; step < steps; step++) {
+      assembler.append(input(at(seq++, 'step/start', { turn: 1, step })))
+      for (let chunk = 0; chunk < CHUNKS; chunk++) assembler.append(chunkInput(seq++, 1, step))
+      assembler.append(input(at(seq++, 'step/end', { turn: 1, step })))
+      assembler.flush()
+    }
+    return { assembler, seq }
+  }
+
+  it('releases settled per-chunk evidence and keeps the folded State', () => {
+    const settled: Observed[] = []
+    const retained: Observed[] = []
+    // Twenty Steps of 5000 deltas: 100k chunks through one Turn.
+    const settledTurn = streamSettledTurn(streamDefinition(settled, true), 20)
+    streamSettledTurn(streamDefinition(retained, false), 2)
+
+    expect(settledTurn.assembler).toBeDefined()
+    expect(Math.max(...settled.map(seen => seen.matches))).toBe(2)
+    expect(retained.some(seen => seen.matches > 2)).toBe(true)
+    expect(settled.map(seen => seen.state)).toEqual(settled.map(() => CHUNKS))
+    expect(retained.map(seen => seen.state)).toEqual(retained.map(() => CHUNKS))
+  })
+
+  it('replays a settled Context from its checkpoint instead of the released Matches', () => {
+    const starts = vi.fn(() => 0)
+    const settled: Observed[] = []
+    const definition: ConversationNodeDefinition<number> = {
+      ...streamDefinition(settled, true),
+      start: starts,
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    let seq = 10
+    assembler.replaceWindow([
+      input(at(seq++, 'step/start', { turn: 1, step: 0 })),
+      ...Array.from({ length: 4 }, () => chunkInput(seq++, 1, 0)),
+      input(at(seq++, 'step/end', { turn: 1, step: 0 })),
+    ], true)
+    assembler.flush()
+    expect(starts).toHaveBeenCalledOnce()
+
+    // The older page supplies the Turn start, so the Turn's lifecycle moves and
+    // every Step Context in it replays.
+    assembler.prepend([input(at(1, 'turn/start', { turn: 1 }))], false)
+    assembler.flush()
+
+    expect(starts).toHaveBeenCalledOnce()
+    expect(settled.at(-1)?.state).toBe(4)
+    expect(settled.at(-1)?.matches).toBe(2)
+  })
+
+  it('rejects settling a Context that read a predecessor', () => {
+    const definition: ConversationNodeDefinition<number> = {
+      ...streamDefinition([], true),
+      start: (_context, _match, reader) => {
+        reader.previous('settled-stream')
+        return 0
+      },
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    assembler.replaceWindow([input(at(1, 'step/start', { turn: 1, step: 0 }))], false)
+    expect(() => assembler.append(input(at(2, 'step/end', { turn: 1, step: 0 }))))
+      .toThrow(/settled a Context that read a predecessor Context/)
+  })
+
+  it('keeps a settled Context wired to the cells it retained', () => {
+    const rebuilds: number[] = []
+    const definition: ConversationNodeDefinition<number> = {
+      kind: 'settled-cells',
+      target: 'chat',
+      locationUpdates: 'project',
+      match: (event) => {
+        const coordinates = event.data as unknown as { turn: number; step: number }
+        if (event.type === 'step/start') return { id: `${coordinates.turn}:${coordinates.step}`, role: 'start' }
+        if (event.type === 'assistant/chunk') return { id: `${coordinates.turn}:${coordinates.step}`, role: 'update' }
+        if (event.type === 'step/end') return { id: `${coordinates.turn}:${coordinates.step}`, role: 'update' }
+        return null
+      },
+      start: () => 0,
+      update: (context, match) => match.event.type === 'assistant/chunk' ? context.state + 1 : context.state,
+      settles: match => match.event.type === 'step/end',
+      buildViewNode: (context) => {
+        rebuilds.push(context.matches.length)
+        return node(context, context.state)
+      },
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    assembler.replaceWindow([input(at(1, 'step/start', { turn: 1, step: 0 }))], false)
+    assembler.append(chunkInput(2, 1, 0))
+    assembler.append(input(at(3, 'step/end', { turn: 1, step: 0 })))
+    assembler.flush()
+    // Turn closure republishes every Step cell of its Turn, so the settled
+    // Context must still be reached through its retained cells — once, not once
+    // per released cell.
+    const before = rebuilds.length
+
+    assembler.append(input(at(4, 'turn/end', { turn: 1 })))
+    assembler.flush()
+
+    expect(rebuilds.length - before).toBe(1)
+    expect(rebuilds.at(-1)).toBe(2)
+  })
+
+  it('folds a later Match onto the checkpoint State', () => {
+    const observed: Observed[] = []
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([streamDefinition(observed, true)]),
+      new TestViewDefinitions([testView()]),
+    )
+    assembler.replaceWindow([input(at(1, 'step/start', { turn: 1, step: 0 }))], false)
+    assembler.flush()
+    assembler.append(chunkInput(2, 1, 0))
+    assembler.append(input(at(3, 'step/end', { turn: 1, step: 0 })))
+    assembler.flush()
+    expect(observed.at(-1)?.matches).toBe(2)
+
+    assembler.append(chunkInput(4, 1, 0))
+    assembler.flush()
+
+    expect(observed.at(-1)?.matches).toBe(3)
+    expect(observed.at(-1)?.state).toBe(2)
   })
 })

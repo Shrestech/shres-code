@@ -17,7 +17,7 @@ export class ConversationEventRegistry extends ConversationDefinitionRegistry<Co
    * @returns idempotent disposer.
    */
   register(definition: ConversationNodeDefinition): () => void {
-    assertDefinitionTarget(definition)
+    assertDefinitionContract(definition)
     return this.registerDefinition(
       definition.kind,
       definition,
@@ -32,7 +32,7 @@ export class ConversationEventRegistry extends ConversationDefinitionRegistry<Co
    * @returns idempotent disposer.
    */
   registerFallback(definition: ConversationNodeDefinition): () => void {
-    assertDefinitionTarget(definition)
+    assertDefinitionContract(definition)
     const target = definition.target
     if (target === undefined) throw new Error('conversation fallback Definition must declare a target')
     if (this.fallback !== undefined) throw new Error('conversation fallback Definition is already registered')
@@ -58,10 +58,15 @@ export class ConversationEventRegistry extends ConversationDefinitionRegistry<Co
   }
 }
 
-function assertDefinitionTarget(definition: ConversationNodeDefinition): void {
+function assertDefinitionContract(definition: ConversationNodeDefinition): void {
   if ((definition.target === undefined) !== (definition.buildViewNode === undefined)) {
     throw new Error(
       `conversation Definition "${definition.kind}" must declare target and buildViewNode together`,
+    )
+  }
+  if (definition.settles !== undefined && definition.locationUpdates !== 'project') {
+    throw new Error(
+      `conversation Definition "${definition.kind}" declares settles() without locationUpdates: 'project'`,
     )
   }
 }

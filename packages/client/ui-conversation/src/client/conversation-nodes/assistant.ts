@@ -33,7 +33,11 @@ interface AssistantState {
   readonly firstVisibleTime: number | undefined
   readonly firstTokenTime: number | undefined
   readonly hidden: boolean
-  readonly final: SessionEvent<'assistant/message'> | undefined
+  /**
+   * Settled Node of the accepted final event. Its block array is retained so a
+   * Location projection rebuild reuses the value the renderer memo compares.
+   */
+  readonly settled: AssistantMessageNode | undefined
   readonly usage: unknown
 }
 
@@ -46,7 +50,7 @@ function initialState(turn: number, step: number): AssistantState {
     firstVisibleTime: undefined,
     firstTokenTime: undefined,
     hidden: false,
-    final: undefined,
+    settled: undefined,
     usage: undefined,
   }
 }
@@ -148,29 +152,36 @@ function closedBoundary(location: ConversationLocation): { seq: number; time: nu
   return undefined
 }
 
+/** Adopt one append-surface final event, reusing the block array for its settled Node. */
+function settle(
+  state: AssistantState,
+  event: SessionEvent<'assistant/message'>,
+  stepStartTime: number | null,
+): AssistantState {
+  const blocks = toAssistantBlocks(event.data.message.content)
+  const settled: AssistantMessageNode = {
+    kind: 'assistant',
+    seq: event.seq,
+    messageId: event.data.message.id,
+    time: event.time,
+    turn: state.turn,
+    step: state.step,
+    blocks,
+    usage: event.data.usage,
+    timing: {
+      stepStartTime,
+      firstTokenTime: state.firstTokenTime ?? null,
+      completedTime: event.time,
+    },
+  }
+  return { ...state, blocks, hidden: false, settled, usage: event.data.usage }
+}
+
 function finalNode(
   state: AssistantState,
   context: ConversationNodeContext<AssistantState>,
 ): AssistantMessageNode | undefined {
-  const final = state.final
-  if (final?.type === 'assistant/message') {
-    const event = final
-    return {
-      kind: 'assistant',
-      seq: event.seq,
-      messageId: event.data.message.id,
-      time: event.time,
-      turn: state.turn,
-      step: state.step,
-      blocks: toAssistantBlocks(event.data.message.content),
-      usage: event.data.usage,
-      timing: {
-        stepStartTime: context.start?.event.time ?? null,
-        firstTokenTime: state.firstTokenTime ?? null,
-        completedTime: event.time,
-      },
-    }
-  }
+  if (state.settled !== undefined) return state.settled
   const location = context.start?.location ?? context.matches.at(-1)?.location
   const boundary = location === undefined ? undefined : closedBoundary(location)
   const blocks = compactBlocks(state.blocks)
@@ -196,13 +207,7 @@ function fallbackState(context: ConversationNodeContext<AssistantState>): Assist
     }
     if (match.event.type === 'assistant/message') {
       state ??= initialState(match.event.data.turn, match.event.data.step)
-      state = {
-        ...state,
-        blocks: toAssistantBlocks(match.event.data.message.content),
-        hidden: false,
-        final: match.event,
-        usage: match.event.data.usage,
-      }
+      state = settle(state, match.event, context.start?.event.time ?? null)
       continue
     }
     if (match.event.type === 'llm/retry' && state !== undefined) {
@@ -271,19 +276,14 @@ export const assistantDefinition: ConversationNodeDefinition<AssistantState> = {
   update: (context, match) => {
     if (match.event.type === 'assistant/chunk') return updateChunk(context.state, match)
     if (match.event.type === 'assistant/message') {
-      return {
-        ...context.state,
-        blocks: toAssistantBlocks(match.event.data.message.content),
-        hidden: false,
-        final: match.event,
-        usage: match.event.data.usage,
-      }
+      return settle(context.state, match.event, context.start?.event.time ?? null)
     }
     if (match.event.type === 'llm/retry') {
       return resetForRetry(context.state)
     }
     return context.state
   },
+  settles: match => match.event.type === 'assistant/message',
   publication: (match) => {
     if (match.event.type === 'step/start') return 'none'
     if (match.event.type !== 'assistant/chunk') return 'immediate'

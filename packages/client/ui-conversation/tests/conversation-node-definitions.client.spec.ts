@@ -117,6 +117,27 @@ function toolResult(callId: string, text: string) {
   }
 }
 
+/** Comparable projection of one assembled Chat snapshot. */
+function normalized(value: ConversationNodeAssembler): {
+  readonly order: readonly string[]
+  readonly rows: readonly unknown[]
+} {
+  const chat = snapshot(value)
+  return {
+    order: [...chat.order],
+    rows: chat.order.map((key) => {
+      const row = chat.nodes.get(key)
+      return {
+        key,
+        kind: row?.kind,
+        anchorSeq: row?.anchorSeq,
+        visibility: row?.visibility,
+        data: row?.data,
+      }
+    }),
+  }
+}
+
 describe('built-in conversation node Definitions', () => {
   it('keeps whitespace and block replacement semantics without rescanning after first visible content', () => {
     const whitespace = assembler([
@@ -968,6 +989,124 @@ describe('built-in conversation node Definitions', () => {
       match(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
     )).toBe(state)
     expect(turnMaxTokensDefinition.buildViewNode?.(context(undefined))).toBeNull()
+  })
+
+
+  it('retains the settled Assistant payload across Location-driven rebuilds', () => {
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: assistantMessage('assistant-settled', 'settled body'),
+      }, { surfaceOp: 'append' }),
+    ])
+    const settled = node(snapshot(value), 'assistant-step')?.data as AssistantChatData
+    const blocks = settled.blocks
+    const finalNode = settled.finalNode
+    expect(finalNode?.kind).toBe('assistant')
+
+    value.append(at(4, 'step/end', { turn: 1, step: 1 }))
+    value.flush()
+
+    const rebuilt = node(snapshot(value), 'assistant-step')?.data as AssistantChatData
+    expect(rebuilt.blocks).toBe(blocks)
+    expect(rebuilt.finalNode).toBe(finalNode)
+    expect(rebuilt.status).toBe('settled')
+  })
+
+
+  it('assembles one event window identically through five ingestion paths', () => {
+    const events: ConversationEventInput[] = [
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'text-delta', index: 0, text: 'first answer' },
+      }),
+      at(4, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: assistantMessage('assistant-path', 'first answer'),
+      }, { surfaceOp: 'append' }),
+      at(5, 'tool/call', { turn: 1, step: 1, callId: 'call-path', name: 'read', arguments: '{}' }),
+      at(6, 'tool/result', {
+        turn: 1,
+        step: 1,
+        message: toolResult('call-path', 'tool output'),
+      }, { surfaceOp: 'append' }),
+      at(7, 'step/end', { turn: 1, step: 1 }),
+      at(8, 'step/start', { turn: 1, step: 2 }),
+      at(9, 'assistant/chunk', {
+        turn: 1,
+        step: 2,
+        chunk: { type: 'text-delta', index: 0, text: 'unfinished thought' },
+      }),
+      at(10, 'step/end', { turn: 1, step: 2 }),
+      at(11, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    ]
+    const head = events.slice(0, 4)
+    const middle = events.slice(4, 8)
+    const tail = events.slice(8)
+
+    const appended = assembler([], false)
+    for (const entry of events) {
+      appended.append(entry)
+      appended.flush()
+    }
+    const splitAppended = assembler(head, false)
+    for (const entry of [...middle, ...tail]) splitAppended.append(entry)
+
+    const prepended = assembler(tail, true)
+    prepended.prepend([...head, ...middle], false)
+
+    const bridged = assembler(middle, true)
+    bridged.prepend(head, true)
+    for (const entry of tail) bridged.append(entry)
+
+    const reference = normalized(assembler(events, false))
+    expect(reference.order.length).toBeGreaterThan(0)
+    for (const path of [appended, splitAppended, prepended, bridged]) {
+      path.flush()
+      expect(normalized(path)).toEqual(reference)
+    }
+  })
+
+  it('publishes the same turn-tail facts for a mid-Turn window and after loading its start', () => {
+    // The window opens inside the Turn: turn/start is still on the host.
+    const midTurn = assembler([
+      at(10, 'step/start', { turn: 1, step: 1 }),
+      at(11, 'assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'text-delta', index: 0, text: 'closing answer' },
+      }),
+      at(12, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: assistantMessage('assistant-mid-window', 'closing answer'),
+      }, { surfaceOp: 'append' }),
+      at(13, 'tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'read', arguments: '{}' }),
+      at(14, 'tool/result', {
+        turn: 1,
+        step: 1,
+        message: toolResult('call-1', 'tool output'),
+      }, { surfaceOp: 'append' }),
+      at(15, 'step/end', { turn: 1, step: 1 }),
+      at(16, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    ], true)
+    const withoutStart = node(snapshot(midTurn), 'turn-tail')?.data as TurnTailChatData
+    // A tool result after the closing answer keeps branching unavailable; the
+    // value must not depend on whether the Turn start happened to be loaded.
+    expect(withoutStart.branchUnavailable).toBe(true)
+    expect(withoutStart.closing?.finalNode.seq).toBe(12)
+
+    midTurn.prepend([at(1, 'turn/start', { turn: 1 })], false)
+    midTurn.flush()
+
+    expect(node(snapshot(midTurn), 'turn-tail')?.data).toEqual(withoutStart)
   })
 
   it('preserves nested Tools and manual compaction evidence when their start events are outside the window', () => {

@@ -2,7 +2,7 @@ import type { SessionEvent } from '@shres-code/shres-code-session/types'
 import type {
   ConversationEventInput, ConversationLocation, ConversationLocationData,
   ConversationLocationDataStore, ConversationStepDataMap, ConversationTimelineSnapshot,
-  ConversationTurnDataMap, StepLocation, TurnLocation,
+  ConversationTurnDataMap, StepLocation, StepTurnLocation, TurnLocation,
 } from '../contract/conversation.ts'
 
 interface OwnedLocationData {
@@ -79,8 +79,42 @@ interface TurnDraft {
   readonly steps: Map<number, StepDraft>
 }
 
-const SESSION_LOCATION = { kind: 'session' } as const
+/** Identity and current Location of one Turn/Step cell shared by every event in it. */
+export interface ConversationLocationCell {
+  /** Stable cell identity; every event with the same Turn/Step coordinates reports this key. */
+  readonly key: string
+  /** Location currently resolved for the cell. */
+  readonly location: ConversationLocation
+}
+
+class MutableLocationCell implements ConversationLocationCell {
+  location: ConversationLocation
+
+  constructor(
+    readonly key: string,
+    readonly coordinates: Coordinates,
+    location: ConversationLocation,
+  ) {
+    this.location = location
+  }
+}
+
+const SESSION_CELL_KEY = 'session'
+const SESSION_CELL: ConversationLocationCell = new MutableLocationCell(
+  SESSION_CELL_KEY,
+  {},
+  { kind: 'session' },
+)
+const SESSION_LOCATION = SESSION_CELL.location
 const UNRESOLVED_LOCATION = { kind: 'unresolved' } as const
+
+function turnCellKey(turn: number): string {
+  return `turn:${turn}`
+}
+
+function stepCellKey(turn: number, step: number): string {
+  return `step:${turn}:${step}`
+}
 
 function payloadCoordinates(event: SessionEvent): Coordinates {
   const data = event.data as unknown as { turn?: unknown; step?: unknown }
@@ -110,21 +144,33 @@ function sameTurn(left: TurnLocation | undefined, right: TurnLocation): boolean 
     && left.data === right.data && sameReferences(left.steps, right.steps)
 }
 
-function sameLocation(left: ConversationLocation | undefined, right: ConversationLocation | undefined): boolean {
-  if (left === undefined || right === undefined || left.kind !== right.kind) return left === right
-  if (left.kind === 'session' || left.kind === 'unresolved') return true
-  if (right.kind === 'session' || right.kind === 'unresolved') return false
-  if (left.kind === 'turn' || right.kind === 'turn') {
-    return left.kind === 'turn' && right.kind === 'turn' && left.turn === right.turn
+function sameTurnLifecycle(left: StepTurnLocation, right: StepTurnLocation): boolean {
+  return left.start === right.start && left.end === right.end && left.status === right.status
+}
+
+/**
+ * A Turn cell changes with its complete TurnLocation. A Step cell changes with
+ * its own StepLocation or the owning Turn's lifecycle: Step cells of one Turn
+ * share that Turn's lifecycle facts, while sibling Step membership is observed
+ * from the Turn cell so a new sibling Step leaves other Steps' cells untouched.
+ */
+function sameLocationCell(left: ConversationLocation, right: ConversationLocation): boolean {
+  if (left.kind === 'session' || left.kind === 'unresolved'
+    || right.kind === 'session' || right.kind === 'unresolved') {
+    return left.kind === right.kind
   }
-  return left.turn === right.turn && left.step === right.step
+  if (left.kind === 'turn' || right.kind === 'turn') {
+    return left.kind === 'turn' && right.kind === 'turn' && sameTurn(left.turn, right.turn)
+  }
+  return left.step === right.step && sameTurnLifecycle(left.turn, right.turn)
 }
 
 /** Session-owned Turn/Step timeline and event-to-Location index. */
 export class ConversationLocationIndex {
   private coordinates = new Map<number, Coordinates>()
-  private locations = new Map<number, ConversationLocation>()
-  private seqsByTurn = new Map<number, Set<number>>()
+  private cells = new Map<string, MutableLocationCell>()
+  private cellsByTurn = new Map<number, Set<string>>()
+  private stepsByTurn = new Map<number, Map<number, StepLocation>>()
   private timeline: ConversationTimelineSnapshot = { turnOrder: [], turns: new Map() }
   private readonly turnDataStores = new Map<number, MutableLocationDataStore>()
   private readonly stepDataStores = new Map<string, MutableLocationDataStore>()
@@ -190,21 +236,37 @@ export class ConversationLocationIndex {
   }
 
   /**
-   * Resolve the latest Location for one event.
+   * Resolve the Location cell of one event.
    * @param event - event already ingested into this index.
-   * @returns current Location, falling back to session when it has no Turn/Step affinity.
+   * @returns the cell shared with every event in the same Turn/Step, falling back to the session cell.
    */
-  locationOf(event: SessionEvent): ConversationLocation {
-    return this.locations.get(event.seq) ?? SESSION_LOCATION
+  cellOf(event: SessionEvent): ConversationLocationCell {
+    return this.cells.get(this.cellKey(this.coordinates.get(event.seq))) ?? SESSION_CELL
   }
 
   /**
-   * Rebuild timeline facts after replace/prepend or a boundary append.
+   * Recompute timeline facts for a complete window after an older page merges.
    * @param entries - complete current window in ascending seq order.
-   * @returns seqs whose resolved Location changed.
+   * @returns cells whose resolved Location changed.
    */
-  rebuild(entries: readonly ConversationEventInput[]): ReadonlySet<number> {
-    const previousLocations = this.locations
+  rebuild(entries: readonly ConversationEventInput[]): readonly ConversationLocationCell[] {
+    return this.recompute(entries)
+  }
+
+  /**
+   * Recompute timeline facts for a replacement window from a cleared index.
+   * @param entries - complete replacement window in ascending seq order.
+   */
+  reset(entries: readonly ConversationEventInput[]): void {
+    this.cells.clear()
+    this.cellsByTurn.clear()
+    this.stepsByTurn.clear()
+    this.coordinates.clear()
+    this.timeline = { turnOrder: [], turns: new Map() }
+    this.recompute(entries)
+  }
+
+  private recompute(entries: readonly ConversationEventInput[]): readonly ConversationLocationCell[] {
     const turns = new Map<number, TurnDraft>()
     const coordinates = new Map<number, Coordinates>()
     let currentTurn: number | undefined
@@ -328,31 +390,29 @@ export class ConversationLocationIndex {
       ? this.timeline
       : { turnOrder, turns: nextTurns }
     this.coordinates = coordinates
-    this.locations = new Map()
-    this.seqsByTurn = new Map()
-    for (const { event } of entries) {
-      const coordinates = this.coordinates.get(event.seq)
-      if (coordinates?.turn !== undefined) this.indexTurnSeq(coordinates.turn, event.seq)
-      this.locations.set(event.seq, this.resolve(event.seq))
-    }
+    this.stepsByTurn = new Map(
+      [...nextTurns].map(([number, turn]) => [number, new Map(turn.steps.map(step => [step.step, step]))]),
+    )
     this.currentTurn = currentTurn
     this.currentStep = currentStep
 
-    const changed = new Set<number>()
+    const changed = new Set<MutableLocationCell>()
     for (const { event } of entries) {
-      if (!sameLocation(previousLocations.get(event.seq), this.locations.get(event.seq))) {
-        changed.add(event.seq)
-      }
+      const cell = this.ensureCell(this.coordinates.get(event.seq) ?? {})
+      const next = this.compose(cell.coordinates)
+      if (sameLocationCell(cell.location, next)) continue
+      cell.location = next
+      changed.add(cell)
     }
-    return changed
+    return [...changed]
   }
 
   /**
-   * Append one Turn/Step boundary while revisiting only the owning Turn.
+   * Append one Turn/Step boundary while revisiting only the cells it can change.
    * @param event - contiguous tail boundary event.
-   * @returns seqs whose immutable Location reference changed.
+   * @returns cells whose resolved Location changed.
    */
-  appendBoundary(event: SessionEvent): ReadonlySet<number> {
+  appendBoundary(event: SessionEvent): readonly ConversationLocationCell[] {
     if (event.type !== 'turn/start' && event.type !== 'turn/end'
       && event.type !== 'step/start' && event.type !== 'step/end') {
       throw new Error(`conversation Location boundary expected, received ${event.type}`)
@@ -380,7 +440,6 @@ export class ConversationLocationIndex {
       turn: turnNumber,
       ...stepNumber === undefined ? {} : { step: stepNumber },
     })
-    this.indexTurnSeq(turnNumber, event.seq)
 
     const previousTurn = this.timeline.turns.get(turnNumber)
     let steps = previousTurn?.steps ?? []
@@ -412,19 +471,27 @@ export class ConversationLocationIndex {
       data: this.turnData(turnNumber),
     }
     const turn = sameTurn(previousTurn, candidate) ? previousTurn as TurnLocation : candidate
-    const turns = new Map(this.timeline.turns)
-    turns.set(turnNumber, turn)
-    const turnOrder = previousTurn === undefined
-      ? [...this.timeline.turnOrder, turnNumber]
-      : this.timeline.turnOrder
-    this.timeline = { turnOrder, turns }
+    if (turn !== previousTurn) {
+      const turns = new Map(this.timeline.turns)
+      turns.set(turnNumber, turn)
+      const turnOrder = previousTurn === undefined
+        ? [...this.timeline.turnOrder, turnNumber]
+        : this.timeline.turnOrder
+      this.timeline = { turnOrder, turns }
+      this.stepsByTurn.set(turnNumber, new Map(turn.steps.map(step => [step.step, step])))
+    }
 
-    const changed = new Set<number>()
-    for (const seq of this.seqsByTurn.get(turnNumber) ?? []) {
-      const previous = this.locations.get(seq)
-      const next = this.resolve(seq)
-      this.locations.set(seq, next)
-      if (!sameLocation(previous, next)) changed.add(seq)
+    const changed = new Set<MutableLocationCell>()
+    const boundaryCell = this.ensureCell(this.coordinates.get(event.seq) ?? {})
+    this.recomputeCell(boundaryCell, changed)
+    const turnCell = this.ensureCell({ turn: turnNumber })
+    this.recomputeCell(turnCell, changed)
+    if (previousTurn === undefined || !sameTurnLifecycle(previousTurn, turn)) {
+      // Step cells embed their Turn's lifecycle, so a Turn-level change refreshes every cell of that Turn.
+      for (const key of this.cellsByTurn.get(turnNumber) ?? []) {
+        const cell = this.cells.get(key)
+        if (cell !== undefined && cell !== turnCell) this.recomputeCell(cell, changed)
+      }
     }
 
     if (event.type === 'step/end' && this.currentTurn === event.data.turn && this.currentStep === event.data.step) {
@@ -434,7 +501,7 @@ export class ConversationLocationIndex {
       this.currentTurn = undefined
       this.currentStep = undefined
     }
-    return changed
+    return [...changed]
   }
 
   /**
@@ -445,7 +512,7 @@ export class ConversationLocationIndex {
     const explicit = payloadCoordinates(event)
     if (explicit.session === true) {
       this.coordinates.set(event.seq, {})
-      this.locations.set(event.seq, SESSION_LOCATION)
+      this.ensureCell({})
       return
     }
     if (explicit.turn !== undefined) {
@@ -455,18 +522,43 @@ export class ConversationLocationIndex {
     }
     const turn = explicit.turn ?? this.currentTurn
     const step = explicit.step ?? (turn === this.currentTurn ? this.currentStep : undefined)
-    this.coordinates.set(event.seq, {
+    const coordinates = {
       ...turn === undefined ? {} : { turn },
       ...turn === undefined || step === undefined ? {} : { step },
-    })
-    if (turn !== undefined) this.indexTurnSeq(turn, event.seq)
-    this.locations.set(event.seq, this.resolve(event.seq))
+    }
+    this.coordinates.set(event.seq, coordinates)
+    this.ensureCell(coordinates)
   }
 
-  private indexTurnSeq(turn: number, seq: number): void {
-    const current = this.seqsByTurn.get(turn) ?? new Set<number>()
-    current.add(seq)
-    this.seqsByTurn.set(turn, current)
+  /** Resolve the cell identity owned by one indexed event's coordinates. */
+  private cellKey(coordinates: Coordinates | undefined): string {
+    if (coordinates?.turn === undefined) return SESSION_CELL_KEY
+    return coordinates.step === undefined
+      ? turnCellKey(coordinates.turn)
+      : stepCellKey(coordinates.turn, coordinates.step)
+  }
+
+  /** Adopt the cell of one coordinate set, creating it at its current Location when new. */
+  private ensureCell(coordinates: Coordinates): MutableLocationCell {
+    const key = this.cellKey(coordinates)
+    const existing = this.cells.get(key)
+    if (existing !== undefined) return existing
+    const cell = new MutableLocationCell(key, coordinates, this.compose(coordinates))
+    this.cells.set(key, cell)
+    if (coordinates.turn !== undefined) {
+      const current = this.cellsByTurn.get(coordinates.turn) ?? new Set<string>()
+      current.add(key)
+      this.cellsByTurn.set(coordinates.turn, current)
+    }
+    return cell
+  }
+
+  /** Republish a cell whose location no longer matches its Turn/Step facts. */
+  private recomputeCell(cell: MutableLocationCell, changed: Set<MutableLocationCell>): void {
+    const next = this.compose(cell.coordinates)
+    if (sameLocationCell(cell.location, next)) return
+    cell.location = next
+    changed.add(cell)
   }
 
   private turnData(turn: number): ConversationLocationDataStore<ConversationTurnDataMap> {
@@ -495,13 +587,12 @@ export class ConversationLocationIndex {
       : this.mutableStepData(stepDataKey(data.turn, requireStep(data)))
   }
 
-  private resolve(seq: number): ConversationLocation {
-    const coordinates = this.coordinates.get(seq)
-    if (coordinates?.turn === undefined) return SESSION_LOCATION
+  private compose(coordinates: Coordinates): ConversationLocation {
+    if (coordinates.turn === undefined) return SESSION_LOCATION
     const turn = this.timeline.turns.get(coordinates.turn)
     if (turn === undefined) return UNRESOLVED_LOCATION
     if (coordinates.step === undefined) return { kind: 'turn', turn }
-    const step = turn.steps.find(candidate => candidate.step === coordinates.step)
+    const step = this.stepsByTurn.get(coordinates.turn)?.get(coordinates.step)
     return step === undefined ? { kind: 'turn', turn } : { kind: 'step', turn, step }
   }
 }

@@ -7,7 +7,7 @@ import type {
 } from '../contract/conversation.ts'
 import { conversationContextKey } from '../contract/conversation.ts'
 import {
-  ConversationLocationIndex, type ConversationLocationDataChange,
+  ConversationLocationIndex, type ConversationLocationCell, type ConversationLocationDataChange,
 } from './conversation-location-index.ts'
 
 interface Dependency {
@@ -15,6 +15,12 @@ interface Dependency {
   readonly key: string | undefined
   readonly revision: number | undefined
   readonly windowGap: boolean
+}
+
+/** Folded State adopted instead of refolding the Matches a settled Context released. */
+interface ContextCheckpoint {
+  readonly seq: number
+  readonly state: unknown
 }
 
 interface InternalContext {
@@ -29,7 +35,11 @@ interface InternalContext {
   revision: number
   readonly current: Map<string, ConversationViewNode | null>
   readonly locationData: Record<ConversationLocationDataScope, ConversationLocationData | null>
+  /** Match positions grouped by Location cell, so a cell change touches only its own Matches. */
+  readonly cellMatches: Map<string, number[]>
   dependencies: Map<string, Dependency>
+  /** Replay baseline left behind by a settled Definition. */
+  checkpoint: ContextCheckpoint | undefined
 }
 
 interface PendingMatch {
@@ -56,6 +66,31 @@ const LOCATION_DATA_SCOPES: readonly ConversationLocationDataScope[] = ['step', 
 
 function emptyLocationData(): Record<ConversationLocationDataScope, ConversationLocationData | null> {
   return { step: null, turn: null }
+}
+
+/** Adopt an empty Context for one Definition-owned business identity. */
+function createContext(
+  key: string,
+  kind: string,
+  id: string,
+  definition: ConversationNodeDefinition,
+): InternalContext {
+  return {
+    key,
+    kind,
+    id,
+    definition,
+    startSeq: undefined,
+    start: undefined,
+    matches: [],
+    state: undefined,
+    revision: 0,
+    current: new Map(),
+    locationData: emptyLocationData(),
+    cellMatches: new Map(),
+    dependencies: new Map(),
+    checkpoint: undefined,
+  }
 }
 
 function maximumPublication(
@@ -139,7 +174,7 @@ export interface ConversationViewDefinitions {
 export class ConversationNodeAssembler implements ConversationViewSnapshotStore {
   private readonly contexts = new Map<string, InternalContext>()
   private readonly contextsByKind = new Map<string, InternalContext[]>()
-  private readonly contextsBySeq = new Map<number, Set<InternalContext>>()
+  private readonly contextsByCell = new Map<string, Set<InternalContext>>()
   private readonly inputs = new Map<number, ConversationEventInput>()
   private readonly locationIndex = new ConversationLocationIndex()
   private readonly dirty = new Set<InternalContext>()
@@ -170,7 +205,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
   replaceWindow(entries: readonly ConversationEventInput[], hasMore: boolean): ConversationPublication {
     this.contexts.clear()
     this.contextsByKind.clear()
-    this.contextsBySeq.clear()
+    this.contextsByCell.clear()
     this.inputs.clear()
     this.dirty.clear()
     this.revised.clear()
@@ -178,7 +213,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     this.hasMore = hasMore
     const sorted = [...entries].sort((left, right) => left.event.seq - right.event.seq)
     for (const entry of sorted) this.inputs.set(entry.event.seq, entry)
-    this.locationIndex.rebuild(sorted)
+    this.locationIndex.reset(sorted)
     this.timelineDirty = true
     for (const entry of sorted) this.matchInput(entry)
     this.replayDependencies()
@@ -205,8 +240,8 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
         this.timelineDirty = true
         publication = 'immediate'
       }
-      this.refreshLocationContexts(this.refreshMatchLocations(changed))
-      if (changed.size > 0) publication = 'immediate'
+      this.refreshLocationContexts(this.refreshCellLocations(changed))
+      if (changed.length > 0) publication = 'immediate'
     } else {
       this.locationIndex.appendNonBoundary(input.event)
     }
@@ -232,9 +267,9 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     for (const entry of fresh) this.inputs.set(entry.event.seq, entry)
     this.hasMore = hasMore
     const previousTimeline = this.locationIndex.snapshot()
-    const changedLocations = this.locationIndex.rebuild(this.sortedInputs())
+    const changedCells = this.locationIndex.rebuild(this.sortedInputs())
     if (this.locationIndex.snapshot() !== previousTimeline) this.timelineDirty = true
-    const affected = this.refreshMatchLocations(changedLocations)
+    const affected = this.refreshCellLocations(changedCells)
     const pending = new Map<string, PendingMatch[]>()
     for (const entry of fresh) {
       publication = maximumPublication(publication, this.collectInput(entry, pending))
@@ -244,7 +279,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     if ((this.revised.size > 0 || previousHasMore !== hasMore) && this.replayDependencies()) {
       publication = 'immediate'
     }
-    if (changedLocations.size > 0) publication = 'immediate'
+    if (changedCells.length > 0) publication = 'immediate'
     this.revised.clear()
     return publication
   }
@@ -370,7 +405,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
       const match: ConversationMatch = {
         ...input,
         role,
-        location: this.locationIndex.locationOf(input.event),
+        location: this.locationIndex.cellOf(input.event).location,
       }
       const matches = pending.get(key) ?? []
       matches.push({ definition, id, match })
@@ -418,26 +453,14 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
       throw new Error(`conversation Context ${key} received more than one start Match`)
     }
     if (context === undefined) {
-      context = {
-        key,
-        kind: definition.kind,
-        id,
-        definition,
-        startSeq: undefined,
-        start: undefined,
-        matches: [],
-        state: undefined,
-        revision: 0,
-        current: new Map(),
-        locationData: emptyLocationData(),
-        dependencies: new Map(),
-      }
+      context = createContext(key, definition.kind, id, definition)
       this.contexts.set(key, context)
     }
+    const cell = this.locationIndex.cellOf(input.event)
     const match: ConversationMatch = {
       ...input,
       role,
-      location: this.locationIndex.locationOf(input.event),
+      location: cell.location,
     }
     const previous = context.matches.at(-1)
     if (previous !== undefined && previous.event.seq >= input.event.seq) {
@@ -452,15 +475,14 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
       context.start = match
       this.indexStartedContext(context)
     }
-    const owners = this.contextsBySeq.get(input.event.seq) ?? new Set<InternalContext>()
-    owners.add(context)
-    this.contextsBySeq.set(input.event.seq, owners)
+    this.registerMatchCell(context, cell.key, context.matches.length - 1)
 
     if (role === 'start') {
       this.replayContext(context)
     } else if (context.state !== undefined) {
       const typed = contextSnapshot(context) as ConversationNodeContext & { readonly state: unknown }
       context.state = requireState(definition, 'update', definition.update(typed, match))
+      if (definition.settles?.(match) === true) this.adoptCheckpoint(context, context.matches.length - 1)
       context.revision++
       this.revised.add(context)
     }
@@ -478,20 +500,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
       if (first === undefined) continue
       let context = this.contexts.get(key)
       if (context === undefined) {
-        context = {
-          key,
-          kind: first.definition.kind,
-          id: first.id,
-          definition: first.definition,
-          startSeq: undefined,
-          start: undefined,
-          matches: [],
-          state: undefined,
-          revision: 0,
-          current: new Map(),
-          locationData: emptyLocationData(),
-          dependencies: new Map(),
-        }
+        context = createContext(key, first.definition.kind, first.id, first.definition)
         this.contexts.set(key, context)
       }
       let discoveredStart: ConversationMatch | undefined
@@ -506,13 +515,11 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
             }
             discoveredStart = entry.match
           }
-          const owners = this.contextsBySeq.get(entry.match.event.seq) ?? new Set<InternalContext>()
-          owners.add(context)
-          this.contextsBySeq.set(entry.match.event.seq, owners)
           return entry.match
         })
         .sort((left, right) => left.event.seq - right.event.seq)
       context.matches = mergeMatches(context.key, additions, context.matches)
+      this.indexContextCells(context)
       if (discoveredStart !== undefined) {
         context.start = discoveredStart
         context.startSeq = discoveredStart.event.seq
@@ -565,28 +572,56 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     if (context.matches[0] !== start) {
       throw new Error(`conversation Context ${context.key} received an update before its start Match`)
     }
-    const dependencies = new Map<string, Dependency>()
-    const reader = this.readerFor(start.event.seq, dependencies)
-    context.state = undefined
-    context.state = requireState(
-      context.definition,
-      'start',
-      context.definition.start(contextSnapshot(context), start, reader),
-    )
-    this.replaceDependencies(context, dependencies)
+    const baseline = context.checkpoint
+    if (baseline === undefined) {
+      const dependencies = new Map<string, Dependency>()
+      const reader = this.readerFor(start.event.seq, dependencies)
+      context.state = undefined
+      context.state = requireState(
+        context.definition,
+        'start',
+        context.definition.start(contextSnapshot(context), start, reader),
+      )
+      this.replaceDependencies(context, dependencies)
+    } else {
+      context.state = baseline.state
+    }
+    let settledAt: number | undefined
     for (let index = 1; index < context.matches.length; index++) {
       const match = context.matches[index]
       if (match === undefined || match.role !== 'update') continue
+      if (baseline !== undefined && match.event.seq <= baseline.seq) continue
       const typed = contextSnapshot(context) as ConversationNodeContext & { readonly state: unknown }
       context.state = requireState(
         context.definition,
         'update',
         context.definition.update(typed, match),
       )
+      if (context.definition.settles?.(match) === true) settledAt = index
     }
+    if (settledAt !== undefined) this.adoptCheckpoint(context, settledAt)
     context.revision++
     this.revised.add(context)
     this.dirty.add(context)
+  }
+
+  /**
+   * Keep the State folded through one Match as the replay baseline and release
+   * the Matches whose effect it already contains, retaining the start Match and
+   * every Match from the settled one onward.
+   */
+  private adoptCheckpoint(context: InternalContext, index: number): void {
+    const settled = context.matches[index]
+    const start = context.start
+    if (settled === undefined || start === undefined || context.state === undefined) return
+    if (context.dependencies.size > 0) {
+      throw new Error(
+        `conversation Definition "${context.kind}" settled a Context that read a predecessor Context`,
+      )
+    }
+    context.checkpoint = { seq: settled.event.seq, state: context.state }
+    context.matches = [start, ...context.matches.slice(index)]
+    this.indexContextCells(context)
   }
 
   private replaceDependencies(context: InternalContext, dependencies: Map<string, Dependency>): void {
@@ -720,22 +755,56 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     return replayed
   }
 
-  private refreshMatchLocations(changedSeqs: ReadonlySet<number>): Set<InternalContext> {
-    const affected = new Set<InternalContext>()
-    if (changedSeqs.size === 0) return affected
-    for (const seq of changedSeqs) {
-      for (const context of this.contextsBySeq.get(seq) ?? []) affected.add(context)
+  /** Index one accepted Match under its Location cell and adopt the cell for its Context. */
+  private registerMatchCell(context: InternalContext, cell: string, index: number): void {
+    const indices = context.cellMatches.get(cell) ?? []
+    indices.push(index)
+    context.cellMatches.set(cell, indices)
+    const owners = this.contextsByCell.get(cell) ?? new Set<InternalContext>()
+    owners.add(context)
+    this.contextsByCell.set(cell, owners)
+  }
+
+  /**
+   * Rebuild one Context's cell grouping after its Matches move: a prepend merges
+   * older Matches into it, and a settle releases the Matches its checkpoint
+   * State already contains.
+   */
+  private indexContextCells(context: InternalContext): void {
+    const previous = new Set(context.cellMatches.keys())
+    context.cellMatches.clear()
+    for (let index = 0; index < context.matches.length; index++) {
+      const match = context.matches[index]
+      if (match === undefined) continue
+      this.registerMatchCell(context, this.locationIndex.cellOf(match.event).key, index)
     }
-    for (const context of affected) {
-      let start = context.start
-      const matches = context.matches.map((match): ConversationMatch => {
-        if (!changedSeqs.has(match.event.seq)) return match
-        const refreshed = { ...match, location: this.locationIndex.locationOf(match.event) }
-        if (match === start) start = refreshed
-        return refreshed
-      })
-      context.matches = matches
-      context.start = start
+    for (const cell of previous) {
+      if (context.cellMatches.has(cell)) continue
+      const owners = this.contextsByCell.get(cell)
+      owners?.delete(context)
+      if (owners?.size === 0) this.contextsByCell.delete(cell)
+    }
+  }
+
+  /** Republish the Matches of changed cells and collect the Contexts that own them. */
+  private refreshCellLocations(changedCells: readonly ConversationLocationCell[]): Set<InternalContext> {
+    const affected = new Set<InternalContext>()
+    for (const cell of changedCells) {
+      const owners = this.contextsByCell.get(cell.key)
+      if (owners === undefined) continue
+      for (const context of owners) {
+        affected.add(context)
+        const indices = context.cellMatches.get(cell.key)
+        if (indices === undefined) continue
+        const previousStart = context.start
+        for (const index of indices) {
+          const match = context.matches[index]
+          if (match === undefined) continue
+          const refreshed: ConversationMatch = { ...match, location: cell.location }
+          context.matches[index] = refreshed
+          if (match === previousStart) context.start = refreshed
+        }
+      }
     }
     return affected
   }

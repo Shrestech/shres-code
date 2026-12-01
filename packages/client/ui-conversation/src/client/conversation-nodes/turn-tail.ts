@@ -1,14 +1,14 @@
 import type { Context } from '@shres-code/cordis'
 import type {
-  ConversationMatch, ConversationNodeContext, ConversationNodeDefinition, TurnLocation,
+  ConversationMatch, ConversationNodeContext, ConversationNodeDefinition,
 } from '@shres-code/shres-code-client-runtime/client'
-import { isAppendSurfaceEvent, toAssistantBlocks } from '@shres-code/shres-code-client-runtime/client'
+import { isAppendSurfaceEvent } from '@shres-code/shres-code-client-runtime/client'
 import type {} from '@shres-code/shres-code-llm-retry/types'
 import type {
   AssistantChatData, FinalAssistantChatData, TurnTailChatData,
 } from '../contract/chat-nodes.ts'
 import { deriveTurnMetrics } from '../chat/turn-metrics.ts'
-import { CHAT_SYNTHETIC_SEQ_OFFSETS, chatNode } from './common.ts'
+import { CHAT_SYNTHETIC_SEQ_OFFSETS, chatNode, turnLocation } from './common.ts'
 
 declare module '@shres-code/shres-code-client-ui-conversation/client' {
   interface ChatNodeDataMap {
@@ -27,92 +27,81 @@ declare module '@shres-code/shres-code-client-runtime/client' {
 interface TurnTailState {
   readonly turn: number
   readonly end?: ConversationMatch
+  /** Latest transcript-bearing event of this Turn, folded so it survives evidence release. */
+  readonly transcript?: number
 }
 
-interface StepEvidence {
-  readonly streamedText: boolean
-  readonly finalized: boolean
-}
+type TailEvent = Parameters<ConversationNodeDefinition['match']>[0]
 
-function hasTextAssistant(event: Parameters<ConversationNodeDefinition['match']>[0]): boolean {
-  return event.type === 'assistant/message'
-    && isAppendSurfaceEvent(event)
-    && toAssistantBlocks(event.data.message.content)
-      .some(block => block.kind === 'text' && block.text.trim() !== '')
-}
-
-function chunkHasText(event: Parameters<ConversationNodeDefinition['match']>[0]): boolean {
-  if (event.type !== 'assistant/chunk') return false
-  const chunk = event.data.chunk
-  if (chunk.type === 'text-delta') return chunk.text.trim() !== ''
-  return chunk.type === 'block-end'
-    && chunk.block.type === 'text'
-    && chunk.block.text.trim() !== ''
-}
-
-function turnCoordinates(event: Parameters<ConversationNodeDefinition['match']>[0]): {
-  readonly turn: number
-  readonly step?: number
-} | undefined {
-  if (event.type === 'assistant/message'
-    || event.type === 'assistant/chunk'
-    || event.type === 'step/end') {
-    return { turn: event.data.turn, step: event.data.step }
-  }
-  if (event.type === 'llm/retry') return { turn: event.data.turn, step: event.data.step }
+/** Seq of an event that must follow the closing Assistant before branching is offered. */
+function transcriptSeq(event: TailEvent): number | undefined {
+  if (event.type === 'tool/call') return event.seq
+  if (event.type === 'tool/result' && isAppendSurfaceEvent(event)) return event.seq
+  if (event.type === 'llm/retry') return event.seq
+  if (event.type === 'turn/end' && event.data.reason.kind === 'error') return event.seq
   return undefined
 }
 
+function hasTextBlocks(blocks: readonly { readonly kind: string; readonly text?: string }[]): boolean {
+  return blocks.some(block => block.kind === 'text' && (block.text ?? '').trim() !== '')
+}
+
+/**
+ * Last visible event of the Turn, read from the Assistant Step data each Step
+ * publishes. Chunk Events are never part of this Context, so a settled Turn
+ * retains no per-chunk evidence.
+ */
 function closingAnchor(context: ConversationNodeContext<TurnTailState>): number {
-  let anchor = context.matches.find(match => match.event.type === 'turn/end')?.event.seq
+  const end = turnEnd(context)
+  let anchor = end?.event.seq
     ?? context.start?.event.seq
     ?? context.matches[0]?.event.seq
     ?? 0
-  const steps = new Map<number, StepEvidence>()
-  for (const match of context.matches) {
-    const event = match.event
-    if (event.type === 'turn/end') continue
-    const coordinates = turnCoordinates(event)
-    if (coordinates?.step === undefined) continue
-    const previous = steps.get(coordinates.step) ?? { streamedText: false, finalized: false }
-    if (event.type === 'assistant/chunk') {
-      steps.set(coordinates.step, {
-        ...previous,
-        streamedText: previous.streamedText || chunkHasText(event),
-      })
-      continue
-    }
-    if (event.type === 'assistant/message') {
-      steps.set(coordinates.step, { streamedText: false, finalized: true })
-      if (hasTextAssistant(event)) {
-        anchor = event.seq + CHAT_SYNTHETIC_SEQ_OFFSETS.finalizedFollowup
+  for (const step of turnLocation(context)?.steps ?? []) {
+    const data = step.data.get('assistant-step')
+    if (data === undefined) continue
+    if (data.status === 'settled') {
+      if (data.finalNode !== undefined && hasTextBlocks(data.blocks)) {
+        anchor = data.finalNode.seq + CHAT_SYNTHETIC_SEQ_OFFSETS.finalizedFollowup
       }
       continue
     }
-    if (event.type === 'llm/retry') {
-      steps.set(coordinates.step, { streamedText: false, finalized: false })
-      continue
-    }
-    if (event.type === 'step/end' && previous.streamedText && !previous.finalized) {
-      anchor = event.seq + CHAT_SYNTHETIC_SEQ_OFFSETS.interruptedFollowup
+    if (data.status === 'interrupted' && step.end !== undefined && hasTextBlocks(data.blocks)) {
+      anchor = step.end.seq + CHAT_SYNTHETIC_SEQ_OFFSETS.interruptedFollowup
     }
   }
   return anchor
 }
 
-function turnLocation(context: ConversationNodeContext<TurnTailState>): TurnLocation | undefined {
-  const location = context.start?.location ?? context.matches[0]?.location
-  return location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
+function hasText(data: AssistantChatData): data is FinalAssistantChatData {
+  return data.finalNode !== undefined && hasTextBlocks(data.blocks)
 }
 
-function hasText(data: AssistantChatData): data is FinalAssistantChatData {
-  return data.finalNode !== undefined
-    && data.blocks.some(block => block.kind === 'text' && block.text.trim() !== '')
+/** State is authoritative once the Context has started, so no Match scan runs on live rebuilds. */
+function turnEnd(context: ConversationNodeContext<TurnTailState>): ConversationMatch | undefined {
+  return context.state === undefined
+    ? context.matches.find(match => match.event.type === 'turn/end')
+    : context.state.end
+}
+
+/**
+ * Latest transcript-bearing event of the Turn. A Context created by an update
+ * before its `turn/start` was loaded has no State, so it reads the same fact
+ * from the Matches still loaded, keeping the published value independent of how
+ * much of the Turn the window holds.
+ */
+function latestTranscript(context: ConversationNodeContext<TurnTailState>): number | undefined {
+  if (context.state !== undefined) return context.state.transcript
+  let latest: number | undefined
+  for (const match of context.matches) {
+    const seq = transcriptSeq(match.event)
+    if (seq !== undefined && (latest === undefined || seq > latest)) latest = seq
+  }
+  return latest
 }
 
 function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChatData | null {
-  const end = context.state?.end
-    ?? context.matches.find(match => match.event.type === 'turn/end')
+  const end = turnEnd(context)
   if (end?.event.type !== 'turn/end') return null
   const turn = turnLocation(context)
   if (turn === undefined) return null
@@ -124,17 +113,9 @@ function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChat
     .sort((left, right) => left.finalNode.seq - right.finalNode.seq)
   const closing = finalized.findLast(hasText) ?? null
   let latestTranscriptSeq = finalized.at(-1)?.finalNode.seq
-  for (const match of context.matches) {
-    const event = match.event
-    const candidate = event.type === 'tool/call'
-      || (event.type === 'tool/result' && isAppendSurfaceEvent(event))
-      || (event.type === 'turn/end' && event.data.reason.kind === 'error')
-      || event.type === 'llm/retry'
-      ? event.seq
-      : undefined
-    if (candidate !== undefined && (latestTranscriptSeq === undefined || candidate > latestTranscriptSeq)) {
-      latestTranscriptSeq = candidate
-    }
+  const tracked = latestTranscript(context)
+  if (tracked !== undefined && (latestTranscriptSeq === undefined || tracked > latestTranscriptSeq)) {
+    latestTranscriptSeq = tracked
   }
   const metrics = deriveTurnMetrics(finalized.map(candidate => candidate.finalNode)).get(end.event.data.turn)
   return {
@@ -152,23 +133,29 @@ function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChat
 export const turnTailDefinition: ConversationNodeDefinition<TurnTailState> = {
   kind: 'turn-tail',
   target: 'chat',
+  locationUpdates: 'project',
   match: (event) => {
     if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
     if (event.type === 'turn/end') return { id: String(event.data.turn), role: 'update' }
     if (event.type === 'tool/call' || event.type === 'tool/result') {
       return { id: String(event.data.turn), role: 'update' }
     }
-    const coordinates = turnCoordinates(event)
-    if (coordinates !== undefined) return { id: String(coordinates.turn), role: 'update' }
+    if (event.type === 'llm/retry') return { id: String(event.data.turn), role: 'update' }
     return null
   },
   start: (_context, match) => {
     if (match.event.type !== 'turn/start') throw new Error('turn-tail start requires turn/start')
     return { turn: match.event.data.turn }
   },
-  update: (context, match) => match.event.type === 'turn/end'
-    ? { ...context.state, end: match }
-    : context.state,
+  update: (context, match) => {
+    const transcript = transcriptSeq(match.event)
+    const state = transcript !== undefined
+      && (context.state.transcript === undefined || transcript > context.state.transcript)
+      ? { ...context.state, transcript }
+      : context.state
+    return match.event.type === 'turn/end' ? { ...state, end: match } : state
+  },
+  settles: match => match.event.type === 'turn/end',
   publication: match => match.event.type === 'turn/end' ? 'immediate' : 'none',
   buildLocationData: (context, scope) => {
     if (scope !== 'turn') return null
