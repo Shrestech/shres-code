@@ -19,6 +19,14 @@ The smoke check uses the app's own Electron executable in Node mode to execute t
 
 The shell writes the latest renderer and host lifecycle diagnostic to Electron's logs directory (`app.getPath('logs')/shres-desktop-diagnostic.json`). The current lifecycle event is overwritten rather than appended, while the same bounded record retains the latest `unresponsive`, `render-process-gone`, or `host-failure` event after a later `responsive` event. It contains only event facts, versions, and labeled main-process memory in bytes and renderer memory in kilobytes; it never stores conversation or request content.
 
+## Desktop performance benchmark
+
+`pnpm run test:desktop:perf` launches the built shell through Playwright's Electron launcher against a disposable `$SHRES_HOME` and prints one `DESKTOP_PERF_RESULT` JSON record per scenario. It reports measured numbers without timing assertions, needs no `DEEPSEEK_API_KEY`, and belongs to no default test lane or CI workflow; `pnpm run test:desktop:perf:built` reruns it without rebuilding. The [lane Agent Note](../../.agents/notes/implemented/testing/2026-12-01-desktop-performance-lane.md) owns the design and its alternatives.
+
+The records cover cold and warm start (launch, first window, host ready, document load, settled client boot, first-contentful-paint, and V8 script compile and run totals from CDP tracing), a 20,000-chunk reasoning storm with the window visible and again hidden (recording both the window's own state and the renderer's `document.visibilityState`), and the cost of reopening an expanded 75-turn history after a session-row click. Load is deterministic and keyless: the client's `?fixture` transport supplies both the reasoning storm and the scripted history, while start phases still measure the real main process, the real host child over its framed pipes, and the real client boot.
+
+The run needs a built workspace and desktop package, plus a session with a window server (the supported macOS ARM64 host). It strips every inherited `ELECTRON_*` variable before launching, because an ambient `ELECTRON_RUN_AS_NODE=1` turns the Electron binary into plain Node and the launch fails before a window exists. It also needs the host child's inspector port, which is the launch flag that permits the workspace-linked development profile, so the lane reserves a free port per run. Numbers are machine-specific: compare runs on one machine and keep the JSON record as the artifact.
+
 ## CI artifacts and releases
 
 The [desktop workflow](../../.github/workflows/desktop.yml) builds and checks pull requests and pushes to `master` and `develop`. Download the `shres-code-mac-arm64` artifact from its Actions run. It contains DMG/ZIP files and SHA-256 checksums, retained for seven days. Archiving the application inside the ZIP preserves executable permissions and Electron framework links across artifact download.
