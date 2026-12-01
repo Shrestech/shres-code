@@ -871,6 +871,7 @@
     "apps/desktop": {
       "entry": [
         "src/main.ts",
+        "tests/**/*.perf.ts",
         "tests/**/*.spec.ts"
       ],
       "project": [

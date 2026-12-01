@@ -34,8 +34,11 @@ const FIXTURE_URL = APPLICATION_URL + '?fixture'
 const SETTLED_SELECTOR = '[class*="frame"]'
 /** Chat surface carrying the loaded-window turn count. */
 const CHAT_FLOW_SELECTOR = '[data-chat-flow]'
-/** Session the in-browser fixture carries a 75-turn history for. */
+/** Session the in-browser fixture carries a paged history for. */
 const FIXTURE_SESSION_ID = 'fx-alpha'
+/** Turns the fixture's long session loads before `Load earlier`, and its total. */
+const FIXTURE_INITIAL_TURNS = 24
+const FIXTURE_HISTORY_TURNS = 75
 /**
  * First-run notice version the disposable settings document acknowledges.
  * Mirrors WELCOME_NOTICE_VERSION in packages/client/ui-settings-models; drift
@@ -48,15 +51,24 @@ const BOOT_TIMEOUT_MS = 300_000
 /** Give-up bound for one storm: pacing time plus generous renderer headroom. */
 const STORM_TIMEOUT_MS = 600_000
 const UI_TIMEOUT_MS = 60_000
+/** Bound on shutdown and on single CDP/evaluate probes. */
+const TEARDOWN_TIMEOUT_MS = 60_000
+const PROBE_TIMEOUT_MS = 30_000
 
-/** Storm pacing shared by both window states: 8 chunks per millisecond of pacing. */
+/**
+ * Storm pacing shared by both window states: 8,000 chunks per second of
+ * fixture pacing. The fixture pumps with renderer timers, so this is the
+ * ceiling a lines-per-second figure can reach and a stalled or throttled
+ * renderer lowers it.
+ */
 const STORM_PACING = { chunksPerInterval: 128, intervalMs: 16 } as const
-/** Foreground storm: the full 20,000-chunk run the renderer must keep up with. */
+/** Foreground storm: 20,000 chunks, about 2.5 s of pacing. */
 const STORM_FOREGROUND = { ...STORM_PACING, chunkCount: 20_000 } as const
 /**
- * Hidden-window storm: fewer chunks because a backgrounded renderer throttles
- * its timers to one interval per second, which would stretch the foreground
- * count into a thirteen-minute run. Both scenarios report lines per second.
+ * Hidden-window storm: the same pacing with fewer chunks, because hiding the
+ * window does not change the rate in this Electron build (measured: identical
+ * lines per second to the foreground run) and the record only needs the
+ * comparison. See STORM_PACING for what a rate here does and does not measure.
  */
 const STORM_HIDDEN = { ...STORM_PACING, chunkCount: 6_400 } as const
 /** Sidebar rows the session-list scenario renders. */
@@ -107,8 +119,15 @@ interface StormReport {
   readonly longTaskP95Ms: number
   readonly maxHeartbeatDelayMs: number
   readonly heartbeatSamples: number
-  readonly overflowCloseLines: number
-  readonly reconnectLines: number
+  /** Lines-per-second the pacing allows; the fixture's own ceiling. */
+  readonly pacingLinesPerSecond: number
+  /**
+   * Always null: the api-proxy queue close and the client reconnect machine sit
+   * on the host-to-client pipe, and the fixture transport replaces the HTTP
+   * client entirely, so this lane cannot provoke either.
+   */
+  readonly streamOverflowCloses: number | null
+  readonly streamReconnects: number | null
   readonly consoleWarnings: number
   readonly pageErrors: number
   readonly markerRendered: boolean
@@ -155,6 +174,34 @@ function since(started: number): number {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolveDelay) => { setTimeout(resolveDelay, ms) })
+}
+
+/**
+ * Bound one wait so a wedged renderer or a stuck shutdown cannot hang the lane.
+ * @param work - the promise to bound.
+ * @param ms - give-up bound.
+ * @param label - subject named in the failure.
+ * @returns the promise's value.
+ */
+async function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const bound = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => { reject(new Error('desktop perf: ' + label + ' did not settle within ' + String(ms) + 'ms')) }, ms)
+  })
+  try {
+    return await Promise.race([work, bound])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Close the application inside a bound; a wedged renderer must not hang the run.
+ * @param app - running application, or undefined when it never launched.
+ */
+async function closeShell(app: ElectronApplication | undefined): Promise<void> {
+  if (app === undefined) return
+  await withTimeout(app.close(), TEARDOWN_TIMEOUT_MS, 'app.close()').catch(() => undefined)
 }
 
 /**
@@ -242,6 +289,11 @@ function packageVersion(path: string): string {
  * @returns paths and the child environment.
  */
 async function createWorld(label: string): Promise<DisposableWorld> {
+  // Fail on a stale build before anything is created, so a missing artifact
+  // never leaves a temporary home or project tree behind.
+  requireArtifact(join(APP_ROOT, 'lib', 'main.js'), 'run the desktop package build first')
+  requireArtifact(join(REPOSITORY_ROOT, 'apps', 'desktop-host', 'lib', 'index.js'), 'run pnpm run build first')
+  requireArtifact(join(REPOSITORY_ROOT, 'apps', 'web', 'dist', 'index.html'), 'run pnpm run build first')
   const home = await mkdtemp(join(tmpdir(), 'shres-desktop-perf-' + label + '-'))
   // The generated project must sit inside the repository build tree, exactly
   // where the development launcher puts it: plugin rows that the bundle
@@ -260,23 +312,26 @@ async function createWorld(label: string): Promise<DisposableWorld> {
     '  welcomeNoticeVersion: ' + WELCOME_NOTICE_VERSION,
     '',
   ].join('\n'), { mode: 0o600 })
-  requireArtifact(join(APP_ROOT, 'lib', 'main.js'), 'run the desktop package build first')
-  requireArtifact(join(REPOSITORY_ROOT, 'apps', 'desktop-host', 'lib', 'index.js'), 'run pnpm run build first')
-  requireArtifact(join(REPOSITORY_ROOT, 'apps', 'web', 'dist', 'index.html'), 'run pnpm run build first')
-  prepareDevelopmentProject({
-    projectDir: project,
-    cliDir: join(REPOSITORY_ROOT, 'apps', 'cli'),
-    hostDir: join(REPOSITORY_ROOT, 'apps', 'desktop-host'),
-    dependencyDir: join(REPOSITORY_ROOT, 'node_modules', '.pnpm', 'node_modules'),
-    version: packageVersion(join(APP_ROOT, 'package.json')),
-  })
-  return {
-    home,
-    projectRoot,
-    project,
-    workspace,
-    userData,
-    environment: disposableEnvironment(home, project, await probeFreePort()),
+  try {
+    prepareDevelopmentProject({
+      projectDir: project,
+      cliDir: join(REPOSITORY_ROOT, 'apps', 'cli'),
+      hostDir: join(REPOSITORY_ROOT, 'apps', 'desktop-host'),
+      dependencyDir: join(REPOSITORY_ROOT, 'node_modules', '.pnpm', 'node_modules'),
+      version: packageVersion(join(APP_ROOT, 'package.json')),
+    })
+    return {
+      home,
+      projectRoot,
+      project,
+      workspace,
+      userData,
+      environment: disposableEnvironment(home, project, await probeFreePort()),
+    }
+  } catch (error) {
+    await rm(home, { recursive: true, force: true })
+    await rm(projectRoot, { recursive: true, force: true })
+    throw error
   }
 }
 
@@ -334,7 +389,7 @@ async function launchShell(world: DisposableWorld): Promise<Shell> {
       },
     }
   } catch (error) {
-    await app.close().catch(() => undefined)
+    await closeShell(app)
     throw error
   }
 }
@@ -360,16 +415,18 @@ async function loadApplicationDocument(app: ElectronApplication, url: string): P
  * @returns the main-process window facts.
  */
 async function windowState(app: ElectronApplication): Promise<{ visible: boolean; minimized: boolean }> {
-  return app.evaluate(({ BrowserWindow }) => {
+  return withTimeout(app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0]
     if (window === undefined) throw new Error('desktop perf: the shell has no window')
     return { visible: window.isVisible(), minimized: window.isMinimized() }
-  })
+  }), PROBE_TIMEOUT_MS, 'window state probe')
 }
 
 /**
- * Hide or show the shell window from the main process: a hidden window is
- * what turns document.visibilityState to hidden, which throttles the renderer.
+ * Hide or show the shell window from the main process. Hiding is what the
+ * desktop record compares against, not what throttles the renderer: this
+ * Electron build keeps document.visibilityState at 'visible' for a hidden
+ * window, and the storm record reports both facts instead of assuming either.
  * @param app - running application.
  * @param hidden - whether the window should end hidden.
  */
@@ -401,10 +458,6 @@ function watchConsole(page: Page): ConsoleWatch {
       page.off('pageerror', onPageError)
     },
   }
-}
-
-function countMatching(lines: readonly string[], pattern: RegExp): number {
-  return lines.filter(line => pattern.test(line)).length
 }
 
 function p95(values: readonly number[]): number {
@@ -518,8 +571,9 @@ async function runChunkStorm(
     const marker = await page.evaluate(startStormSource(FIXTURE_SESSION_ID, scenario)) as string
     const running = page.locator('[data-variant="think"][data-state="running"]').last()
     await running.waitFor({ timeout: UI_TIMEOUT_MS })
+    let state: { emitted: number } | null = null
     for (;;) {
-      const state = await page.evaluate(STORM_STATE_SOURCE) as { emitted: number } | null
+      state = await page.evaluate(STORM_STATE_SOURCE) as { emitted: number } | null
       if (state !== null && state.emitted >= scenario.chunkCount) break
       if (performance.now() - startedAt > STORM_TIMEOUT_MS) {
         throw new Error(
@@ -530,6 +584,7 @@ async function runChunkStorm(
       await delay(100)
     }
     const wallMs = performance.now() - startedAt
+    const emitted = state?.emitted ?? 0
     const rendered = await running.textContent()
     const probe = await page.evaluate(READ_STORM_PROBE_SOURCE) as {
       longTasks: number[]
@@ -542,9 +597,9 @@ async function runChunkStorm(
       chunkCount: scenario.chunkCount,
       chunksPerInterval: scenario.chunksPerInterval,
       intervalMs: scenario.intervalMs,
-      emitted: scenario.chunkCount,
+      emitted,
       wallMs: rounded(wallMs),
-      linesPerSecond: rounded(scenario.chunkCount / (wallMs / 1_000)),
+      linesPerSecond: rounded(emitted / (wallMs / 1_000)),
       visibilityState: probe.visibilityState,
       longTasks: probe.longTasks.length,
       longTaskTotalMs: rounded(probe.longTasks.reduce((sum, value) => sum + value, 0)),
@@ -552,13 +607,9 @@ async function runChunkStorm(
       longTaskP95Ms: rounded(p95(probe.longTasks)),
       maxHeartbeatDelayMs: rounded(Math.max(0, probe.maxHeartbeatDelayMs)),
       heartbeatSamples: probe.samples,
-      // The api-proxy queue close (DEFAULT_EVENT_QUEUE_MAX_FRAMES /
-      // DEFAULT_EVENT_QUEUE_MAX_BYTES) gates the host-to-client frame queue.
-      // The fixture transport produces frames inside the renderer, so no host
-      // queue exists to close; these counts record the absence, not the health
-      // of the real pipe.
-      overflowCloseLines: countMatching([...tripwire.warnings, ...tripwire.errors], /fell behind|overflow/iu),
-      reconnectLines: countMatching([...tripwire.warnings, ...tripwire.errors], /reconnect/iu),
+      pacingLinesPerSecond: rounded(scenario.chunksPerInterval / (scenario.intervalMs / 1_000)),
+      streamOverflowCloses: null,
+      streamReconnects: null,
       consoleWarnings: tripwire.warnings.length,
       pageErrors: tripwire.errors.length,
       markerRendered: rendered !== null && rendered.includes(marker),
@@ -585,16 +636,20 @@ async function measureScriptCompilation(
     for (const event of payload.value ?? []) events.push(event)
   }
   session.on('Tracing.dataCollected', onData)
-  const started = performance.now()
   try {
+    const unavailable = await startTracing(session)
+    if (unavailable !== null) {
+      console.warn('desktop perf: CDP tracing unavailable (' + unavailable + '); reporting wall-clock phases only')
+      return null
+    }
+    const started = performance.now()
     const complete = new Promise<void>((resolveComplete) => {
       session.once('Tracing.tracingComplete', () => { resolveComplete() })
     })
-    await session.send('Tracing.start', { categories: V8_TRACE_CATEGORIES, transferMode: 'ReportEvents' })
     await page.reload({ waitUntil: 'load', timeout: BOOT_TIMEOUT_MS })
     await page.waitForSelector(SETTLED_SELECTOR, { timeout: BOOT_TIMEOUT_MS, state: 'attached' })
     const navigationToSettledMs = since(started)
-    await session.send('Tracing.end')
+    await session.send('Tracing.end').catch(() => undefined)
     await Promise.race([complete, delay(30_000)])
     const total = (names: readonly string[]): { ms: number; count: number } => {
       const matched = events.filter(event => event.name !== undefined && names.includes(event.name))
@@ -615,13 +670,25 @@ async function measureScriptCompilation(
       navigationToSettledMs,
       traces: events.length,
     }
-  } catch {
-    // Tracing is a diagnostic, not a contract: an unavailable CDP domain
-    // leaves the lane reporting wall-clock phases only.
-    return null
   } finally {
     session.off('Tracing.dataCollected', onData)
     await session.detach().catch(() => undefined)
+  }
+}
+
+/**
+ * Start V8 tracing on one renderer target.
+ * @param session - the page's CDP session.
+ * @returns null when tracing started, or the message saying why it could not.
+ */
+async function startTracing(session: CDPSession): Promise<string | null> {
+  try {
+    await session.send('Tracing.start', { categories: V8_TRACE_CATEGORIES, transferMode: 'ReportEvents' })
+    return null
+  } catch (error) {
+    // The Tracing domain is optional in some embeddings; the caller says so in
+    // its warning and reports wall-clock phases only.
+    return error instanceof Error ? error.message : String(error)
   }
 }
 
@@ -688,15 +755,40 @@ async function ensureChatView(page: Page): Promise<void> {
  */
 async function dismissWelcomeNotice(page: Page): Promise<boolean> {
   const button = page.getByRole('button', { name: 'Continue', exact: true })
+  if (await button.count() === 0) return false
   try {
-    await button.first().click({ timeout: 20_000 })
+    await button.first().click({ timeout: 5_000 })
     return true
   } catch {
     // The notice closes itself once the profile acknowledges it, and the
-    // pre-acknowledgement below usually keeps it from rendering at all; a
+    // pre-acknowledgement above usually keeps it from rendering at all; a
     // missing, disabled-while-loading, or detaching button is not a failure.
     return false
   }
+}
+
+/**
+ * Neutralize the first-run notice on the fixture transport. Fixture settings
+ * writes are rejected, so the notice can never acknowledge there: it keeps a
+ * full-window mask and leaves `#root` inert, which would swallow every later
+ * click. This hides only that notice and drops the inert flag, the same way the
+ * web stress lane hides the fixture's onboarding overlay.
+ * @param page - application window booted on the fixture transport.
+ * @returns the number of notice roots hidden.
+ */
+async function neutralizeWelcomeNotice(page: Page): Promise<number> {
+  return withTimeout(page.evaluate(() => {
+    let hidden = 0
+    for (const node of document.querySelectorAll('[role="presentation"]')) {
+      if (node.textContent?.includes('Internal Testing Notice')) {
+        ;(node as HTMLElement).style.display = 'none'
+        hidden += 1
+      }
+    }
+    const root = document.getElementById('root')
+    if (root !== null) root.inert = false
+    return hidden
+  }), PROBE_TIMEOUT_MS, 'welcome notice neutralization')
 }
 
 /**
@@ -714,6 +806,7 @@ async function openFixtureSession(shell: Shell, url: string = FIXTURE_URL): Prom
   )
   await loadApplicationDocument(shell.app, url)
   await shell.page.waitForSelector(SETTLED_SELECTOR, { timeout: BOOT_TIMEOUT_MS, state: 'attached' })
+  await neutralizeWelcomeNotice(shell.page)
   try {
     await shell.page.locator(CHAT_FLOW_SELECTOR).first().waitFor({ timeout: 15_000 })
     return
@@ -772,8 +865,9 @@ interface SessionListStormReport {
   readonly maxHeartbeatDelayMs: number
   readonly consoleWarnings: number
   readonly pageErrors: number
-  readonly overflowCloseLines: number
-  readonly reconnectLines: number
+  /** Always null: the fixture transport has no host frame queue or reconnect machine. */
+  readonly streamOverflowCloses: number | null
+  readonly streamReconnects: number | null
 }
 
 interface AgenticTurnReport {
@@ -808,7 +902,7 @@ interface AgenticTurnReport {
  * @returns the delivery counter, which fails loud when the fixture is absent.
  */
 async function muxFrameCount(page: Page): Promise<number> {
-  const count = await page.evaluate(MUX_FRAME_COUNT_SOURCE)
+  const count = await withTimeout(page.evaluate(MUX_FRAME_COUNT_SOURCE), PROBE_TIMEOUT_MS, 'mux frame counter')
   if (typeof count !== 'number') throw new Error('desktop perf: the fixture mux frame counter is unavailable')
   return count
 }
@@ -873,7 +967,7 @@ interface ProbeFacts {
  * @param page - application window.
  */
 async function probeFacts(page: Page): Promise<ProbeFacts> {
-  return page.evaluate(READ_STORM_PROBE_SOURCE) as Promise<ProbeFacts>
+  return withTimeout(page.evaluate(READ_STORM_PROBE_SOURCE), PROBE_TIMEOUT_MS, 'storm probe read')
 }
 
 function longTaskFields(longTasks: readonly number[]): { count: number; totalMs: number; maxMs: number; p95Ms: number } {
@@ -903,8 +997,9 @@ async function runSessionListStorm(app: ElectronApplication, page: Page): Promis
     const sidebarRows = await page.getByRole('treeitem').count()
     const startedAt = performance.now()
     await page.evaluate(startStormSource(STREAM_SESSION_ID, SESSION_LIST_STORM))
+    let state: { emitted: number } | null = null
     for (;;) {
-      const state = await page.evaluate(STORM_STATE_SOURCE) as { emitted: number } | null
+      state = await page.evaluate(STORM_STATE_SOURCE) as { emitted: number } | null
       if (state !== null && state.emitted >= SESSION_LIST_STORM.chunkCount) break
       if (performance.now() - startedAt > STORM_TIMEOUT_MS) {
         throw new Error('desktop perf: session-list storm stalled at ' + String(state?.emitted ?? 0) + ' chunks')
@@ -912,6 +1007,7 @@ async function runSessionListStorm(app: ElectronApplication, page: Page): Promis
       await delay(100)
     }
     const wallMs = performance.now() - startedAt
+    const emitted = state?.emitted ?? 0
     const probe = await probeFacts(page)
     const framesDelivered = await muxFrameCount(page) - framesBefore
     await collectGarbage(session)
@@ -928,9 +1024,9 @@ async function runSessionListStorm(app: ElectronApplication, page: Page): Promis
       chunkCount: SESSION_LIST_STORM.chunkCount,
       chunksPerInterval: SESSION_LIST_STORM.chunksPerInterval,
       intervalMs: SESSION_LIST_STORM.intervalMs,
-      emitted: SESSION_LIST_STORM.chunkCount,
+      emitted,
       wallMs: rounded(wallMs),
-      chunksPerSecond: rounded(SESSION_LIST_STORM.chunkCount / (wallMs / 1_000)),
+      chunksPerSecond: rounded(emitted / (wallMs / 1_000)),
       framesDelivered,
       framesPerSecond: rounded(framesDelivered / (wallMs / 1_000)),
       scriptMs: cost.scriptMs,
@@ -948,8 +1044,8 @@ async function runSessionListStorm(app: ElectronApplication, page: Page): Promis
       maxHeartbeatDelayMs: rounded(Math.max(0, probe.maxHeartbeatDelayMs)),
       consoleWarnings: tripwire.warnings.length,
       pageErrors: tripwire.errors.length,
-      overflowCloseLines: countMatching([...tripwire.warnings, ...tripwire.errors], /fell behind|overflow/iu),
-      reconnectLines: countMatching([...tripwire.warnings, ...tripwire.errors], /reconnect/iu),
+      streamOverflowCloses: null,
+      streamReconnects: null,
     }
   } finally {
     tripwire.stop()
@@ -977,8 +1073,9 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
     const perStepScriptMs: number[] = []
     let lastScriptMs = before.scriptMs
     let lastStep = 0
+    let state: { step: number; emitted: number } | null = null
     for (;;) {
-      const state = await page.evaluate(AGENTIC_STATE_SOURCE) as { step: number; emitted: number } | null
+      state = await page.evaluate(AGENTIC_STATE_SOURCE) as { step: number; emitted: number } | null
       if (state !== null && state.step > lastStep) {
         // Sample at the boundary: the delta belongs to the step that just closed.
         const sample = await rendererCost(session)
@@ -994,6 +1091,7 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
       await delay(50)
     }
     const wallMs = performance.now() - startedAt
+    const emitted = state?.emitted ?? 0
     const probe = await probeFacts(page)
     const framesDelivered = await muxFrameCount(page) - framesBefore
     await collectGarbage(session)
@@ -1003,9 +1101,9 @@ async function runAgenticTurn(app: ElectronApplication, page: Page): Promise<Age
     const rendered = await page.getByText(marker, { exact: false }).count()
     return {
       plan: AGENTIC_TURN,
-      emitted: AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep,
+      emitted,
       wallMs: rounded(wallMs),
-      chunksPerSecond: rounded((AGENTIC_TURN.steps * AGENTIC_TURN.chunksPerStep) / (wallMs / 1_000)),
+      chunksPerSecond: rounded(emitted / (wallMs / 1_000)),
       framesDelivered,
       framesPerSecond: rounded(framesDelivered / (wallMs / 1_000)),
       scriptMs: cost.scriptMs,
@@ -1091,7 +1189,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
       }
       hidden = await runChunkStorm(shell.app, shell.page, 'hidden', STORM_HIDDEN)
       await setWindowHidden(shell.app, false)
-      await shell.app.close()
+      await withTimeout(shell.app.close(), TEARDOWN_TIMEOUT_MS, 'first launch shutdown')
       shell = undefined
 
       // Second launch over the same home: the profile, the dependency
@@ -1101,7 +1199,10 @@ describe('manual desktop performance: start, stream storm, and history restore',
       compilation = await measureScriptCompilation(shell.app, shell.page)
 
       expect(foreground?.emitted).toBe(STORM_FOREGROUND.chunkCount)
+      expect(foreground?.markerRendered).toBe(true)
+      expect(foreground?.pageErrors).toBe(0)
       expect(hidden?.emitted).toBe(STORM_HIDDEN.chunkCount)
+      expect(hidden?.markerRendered).toBe(true)
       console.info('DESKTOP_PERF_RESULT ' + JSON.stringify({
         scenario: 'start-and-storm',
         machine: { platform: process.platform, arch: process.arch, node: process.version },
@@ -1114,7 +1215,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
         warmNavigationCompilation: compilation,
       }, null, 2))
     } finally {
-      await shell?.app.close().catch(() => undefined)
+      await closeShell(shell?.app)
       await rm(world.home, { recursive: true, force: true })
       await rm(world.projectRoot, { recursive: true, force: true })
     }
@@ -1134,6 +1235,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
       let expandedTurns = initialTurns
       for (;;) {
         if (await loadEarlier.count() === 0) break
+        await neutralizeWelcomeNotice(page)
         const previous = expandedTurns
         await loadEarlier.first().click()
         expandedTurns = await stableCount(
@@ -1144,47 +1246,55 @@ describe('manual desktop performance: start, stream storm, and history restore',
       }
       const expandMs = rounded(performance.now() - expandStarted)
 
-      // The fixture lists the long session first and its child second; the
-      // text filter keeps the pair identifiable after the list re-sorts.
-      const rows = page.getByRole('treeitem')
-      const longSession = page.getByRole('treeitem').filter({ hasText: 'Fixture historySessions' }).first()
-      const companionSession = rows.filter({ hasNotText: 'Fixture historySessions' }).first()
-      await companionSession.click()
+      // Switch away by opening a fresh session: the fixture's sibling row is a
+      // child session, and the sidebar's only reliable switch target is a new
+      // session. \`switchedAway\` below proves the conversation actually moved.
+      await neutralizeWelcomeNotice(page)
+      await page.getByRole('button', { name: 'New Session' }).first().click()
       await delay(1_000)
-      let companionTurns: number | null = null
+      let awayTurns: number | null = null
       try {
-        companionTurns = await conversationTurns(page)
+        awayTurns = await chatTurnCount(page)
       } catch {
-        // The companion row opened no Chat surface (a child or blank session);
-        // switchedAway below reports whether the conversation actually moved.
+        // The fresh session renders no Chat flow yet; \`switchedAway\` reads that
+        // as a switch away, which is what the restore is measured against.
       }
-      const switchedAway = companionTurns === null || companionTurns !== expandedTurns
+      const switchedAway = awayTurns === null || awayTurns !== expandedTurns
 
+      await neutralizeWelcomeNotice(page)
+      const longSession = page.getByRole('treeitem').filter({ hasText: 'Fixture historySessions' }).first()
       const restoreStarted = performance.now()
       await longSession.click()
       await ensureChatView(page)
       const restoredTurns = await stableCount(() => chatTurnCount(page), value => value > 0, UI_TIMEOUT_MS)
       const restoreMs = rounded(performance.now() - restoreStarted)
 
-      expect(initialTurns).toBeGreaterThan(0)
-      expect(expandedTurns).toBeGreaterThanOrEqual(initialTurns)
-      expect(restoredTurns).toBeGreaterThan(0)
+      // How much of the expanded window survives a switch is the client's to
+      // decide, so it is reported, not asserted; the assertions cover what the
+      // fixture and the switch must do for the number to mean anything.
+      const expandedWindowSurvived = restoredTurns === expandedTurns
+      expect(initialTurns).toBe(FIXTURE_INITIAL_TURNS)
+      expect(expandedTurns).toBe(FIXTURE_HISTORY_TURNS)
+      expect(switchedAway).toBe(true)
+      expect(restoredTurns).toBeGreaterThanOrEqual(FIXTURE_INITIAL_TURNS)
       console.info('DESKTOP_PERF_RESULT ' + JSON.stringify({
         scenario: 'fixture-history-restore',
         machine: { platform: process.platform, arch: process.arch, node: process.version },
         start: shell.start,
         history: {
+          fixtureTurns: FIXTURE_HISTORY_TURNS,
           initialTurns,
           expandedTurns,
           expandMs,
           switchedAway,
-          companionTurns,
+          awayTurns,
           restoredTurns,
+          expandedWindowSurvived,
           restoreMs,
         },
       }, null, 2))
     } finally {
-      await shell?.app.close().catch(() => undefined)
+      await closeShell(shell?.app)
       await rm(world.home, { recursive: true, force: true })
       await rm(world.projectRoot, { recursive: true, force: true })
     }
@@ -1207,7 +1317,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
         report,
       }, null, 2))
     } finally {
-      await shell?.app.close().catch(() => undefined)
+      await closeShell(shell?.app)
       await rm(world.home, { recursive: true, force: true })
       await rm(world.projectRoot, { recursive: true, force: true })
     }
@@ -1230,7 +1340,7 @@ describe('manual desktop performance: start, stream storm, and history restore',
         report,
       }, null, 2))
     } finally {
-      await shell?.app.close().catch(() => undefined)
+      await closeShell(shell?.app)
       await rm(world.home, { recursive: true, force: true })
       await rm(world.projectRoot, { recursive: true, force: true })
     }
