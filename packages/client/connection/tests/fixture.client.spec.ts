@@ -36,6 +36,23 @@ interface TimingHooks {
   completeModelRetry(id: string): void
   appendSilent(id: string, msg: string): void
   breakStreams(): void
+  muxFrameCount(): number
+  startAgenticTurnStorm(
+    id: string,
+    steps: number,
+    chunksPerStep: number,
+    chunksPerInterval: number,
+    intervalMs: number,
+  ): string
+  agenticTurnStormState(): {
+    sessionId: string
+    steps: number
+    step: number
+    emitted: number
+    closedStepMs: number[]
+    marker: string
+    emitting: boolean
+  } | null
 }
 const timing = (): TimingHooks => (globalThis as Record<string, unknown>).__fxTiming as TimingHooks
 
@@ -1157,5 +1174,74 @@ describe('FixtureApiClient (protocol-level fake carrier)', () => {
     expect(hostOrder).toEqual(['open']) // established even though the host stream stays silent
     habort.abort()
     if (raced === 'idle') await hostIterator.return?.(undefined)
+  })
+})
+
+
+describe('fixture bulk sessions and the agentic storm', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('rejects a negative, fractional, or non-numeric fixtureSessions count', () => {
+    for (const raw of ['-1', '1.5', 'NaN', 'many']) {
+      vi.stubGlobal('location', { search: '?fixture&fixtureSessions=' + raw })
+      expect(() => new FixtureApiClient(), raw).toThrow(/fixtureSessions must be a non-negative safe integer/)
+    }
+  })
+
+  it('treats an empty fixtureSessions value as absent', async () => {
+    vi.stubGlobal('location', { search: '?fixture&fixtureSessions=' })
+    const listed = await new FixtureApiClient().sessions.list({})
+    if (!listed.result.ok) throw new Error('session list failed')
+    expect(listed.result.value.items.map(item => item.sessionId)).toEqual(
+      ['fx-alpha', 'fx-beta', 'fx-gamma'],
+    )
+  })
+
+  it('lists the requested bulk sessions beside the resident three', async () => {
+    vi.stubGlobal('location', { search: '?fixture&fixtureSessions=4' })
+    const client = new FixtureApiClient()
+    const listed = await client.sessions.list({})
+    if (!listed.result.ok) throw new Error('session list failed')
+    const ids = listed.result.value.items.map(item => item.sessionId)
+    expect(ids).toHaveLength(7)
+    expect(ids).toEqual(expect.arrayContaining([
+      sid('fx-bulk-0000'), sid('fx-bulk-0001'), sid('fx-bulk-0002'), sid('fx-bulk-0003'),
+    ]))
+    const workspaces = await client.workspace.list({})
+    if (!workspaces.result.ok) throw new Error('workspace list failed')
+    expect(workspaces.result.value.items[0]?.sessionIds).toHaveLength(7)
+  })
+
+  it('emits one agentic turn whose steps each close with a tool round', async () => {
+    const api = createFixtureApi()
+    const hooks = timing()
+    const abort = new AbortController()
+    const framesPromise = collect<MuxFrame>(
+      api.events.mux(req({}), abort.signal),
+      abort,
+      frames => frames.some(frame => frame.type === 'session/event'
+        && (frame.event as unknown as { type: string }).type === 'turn/end'),
+    )
+    hooks.startAgenticTurnStorm('fx-alpha', 2, 2, 2, 1)
+    const frames = await framesPromise
+    const events = frames
+      .filter((frame): frame is Extract<MuxFrame, { type: 'session/event' }> => frame.type === 'session/event')
+      .map(frame => frame.event as unknown as { type: string; data?: { turn?: number; step?: number } })
+    expect(events[0]?.type).toBe('turn/start')
+    expect(events.at(-1)?.type).toBe('turn/end')
+    // Step boundaries arrive in order, one tool round each, before the turn closes.
+    expect(events.filter(event => event.type === 'step/start').map(event => event.data?.step)).toEqual([0, 1])
+    expect(events.filter(event => event.type === 'step/end').map(event => event.data?.step)).toEqual([0, 1])
+    expect(events.filter(event => event.type === 'tool/call')).toHaveLength(2)
+    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(2)
+    expect(events.filter(event => event.type === 'assistant/chunk' && event.data?.step === 0)).toHaveLength(4)
+    // The producer records one close time per step, so a consumer never has to
+    // reconstruct step boundaries from its own polling.
+    const state = hooks.agenticTurnStormState()
+    expect(state?.closedStepMs).toHaveLength(2)
+    expect(state?.emitting).toBe(false)
+    expect(state?.step).toBe(2)
   })
 })
