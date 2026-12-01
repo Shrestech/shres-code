@@ -382,6 +382,61 @@ function makeHarness(init?: Partial<ConversationSnapshot>) {
   }
 }
 
+/** A ResizeObserver stub whose notifications the spec delivers by hand. */
+function stubResizeObserver(): () => void {
+  let notify: (() => void) | undefined
+  class ResizeObserverStub {
+    constructor(callback: ResizeObserverCallback) {
+      notify = () => { callback([], this) }
+    }
+
+    observe = vi.fn()
+    unobserve = vi.fn()
+    disconnect = vi.fn()
+  }
+  vi.stubGlobal('ResizeObserver', ResizeObserverStub)
+  return () => { notify?.() }
+}
+
+/**
+ * Animation frames the spec flushes by hand, so a trailing follow is
+ * deterministic. The virtualizer requests frames of its own, so the queue is
+ * flushed rather than counted.
+ */
+function installFollowFrames(): { flush: () => void } {
+  const queued = new Map<number, FrameRequestCallback>()
+  let nextId = 1
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = nextId
+    nextId += 1
+    queued.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => { queued.delete(id) })
+  return {
+    flush: () => {
+      const callbacks = [...queued.values()]
+      queued.clear()
+      act(() => { for (const callback of callbacks) callback(0) })
+    },
+  }
+}
+
+/** Mount the chat view over a scrollport whose height the spec controls, pinned to the floor. */
+function pinnedChat() {
+  const h = makeHarness({ nodes: [user(1, 'q'), assistant(2, 'a')] })
+  const view = render(<h.ChatView {...h.props} />)
+  const scroller = view.container.querySelector('[class*="scroll"]') as HTMLDivElement
+  let height = 0
+  Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => height })
+  Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 300 })
+  return {
+    scroller,
+    setHeight: (value: number) => { height = value },
+    top: () => scroller.scrollTop,
+  }
+}
+
 /** Simulate reader input (any device): a delivered position that deviates
  * from the observed-top ledger of programmatic writes. */
 function readerScroll(element: HTMLElement, top: number): void {
@@ -1242,6 +1297,60 @@ describe('ChatView', () => {
     act(() => { notify?.() })
     expect(scroller.scrollTop).toBe(200)
     expect(observe).toHaveBeenCalled()
+  })
+
+  it('lands a second size change from the same frame on the next frame', () => {
+    const frames = installFollowFrames()
+    const clock = vi.spyOn(performance, 'now')
+    let now = 50_000
+    clock.mockImplementation(() => now)
+    const notify = stubResizeObserver()
+    const chat = pinnedChat()
+    chat.setHeight(1_000)
+    chat.scroller.scrollTop = 700
+    fireEvent.scroll(chat.scroller)
+
+    // The frame's first request pins immediately, so this frame paints at the floor.
+    chat.setHeight(1_200)
+    act(() => { notify() })
+    expect(chat.top()).toBe(1_200)
+
+    // The virtualizer's measurement pass lands later in the same frame with a
+    // taller host: the pin is not dropped, it is deferred to one trailing follow.
+    now += 8
+    chat.setHeight(1_400)
+    act(() => { notify() })
+    expect(chat.top()).toBe(1_200)
+    frames.flush()
+    expect(chat.top()).toBe(1_400)
+
+    // A trailing follow over unchanged content writes nothing.
+    now += 8
+    act(() => { notify() })
+    frames.flush()
+    expect(chat.top()).toBe(1_400)
+  })
+
+  it('keeps every frame pinned when two land inside the follow window', () => {
+    // A 120 Hz display fits two frames into the 16 ms window, so alternating
+    // frames would otherwise drop their follow and leave the view short.
+    const frames = installFollowFrames()
+    const clock = vi.spyOn(performance, 'now')
+    let now = 50_000
+    clock.mockImplementation(() => now)
+    const notify = stubResizeObserver()
+    const chat = pinnedChat()
+    chat.setHeight(1_000)
+    chat.scroller.scrollTop = 700
+    fireEvent.scroll(chat.scroller)
+
+    for (const height of [1_200, 1_300, 1_450]) {
+      now += 8
+      chat.setHeight(height)
+      act(() => { notify() })
+      frames.flush()
+      expect(chat.top()).toBe(height)
+    }
   })
 
   it('entering the at-bottom threshold does not snap the remaining scroll distance', () => {

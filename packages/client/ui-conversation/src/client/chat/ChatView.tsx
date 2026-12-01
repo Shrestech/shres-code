@@ -457,6 +457,7 @@ export function ChatView({
 
   useEffect(() => () => {
     if (restoreFrameRef.current !== null) cancelAnimationFrame(restoreFrameRef.current)
+    if (trailingFollowRef.current !== null) cancelAnimationFrame(trailingFollowRef.current)
   }, [])
 
   const onScrollRef = useRef(() => {})
@@ -519,30 +520,61 @@ export function ChatView({
     }
   }, [])
 
+  /** The scrollport to pin, when this view is open, mounted, and following. */
+  const followTarget = (): HTMLElement | null => {
+    const local = listRef.current
+    if (openState !== 'open' || local === null || !atBottomRef.current) return null
+    return scrollerOf(local)
+  }
+  /** Height the last pinned write covered, so a trailing follow can skip unchanged content. */
+  const followedHeightRef = useRef(0)
+  /** The pending trailing follow, coalescing every later request in one frame. */
+  const trailingFollowRef = useRef<number | null>(null)
+  /** Pin the reader to the floor and record the position the browser delivers. */
+  const pinToFloor = (el: HTMLElement): void => {
+    followedHeightRef.current = el.scrollHeight
+    el.scrollTop = followedHeightRef.current
+    observedTopRef.current = el.scrollTop
+    chatScroll.save(null)
+  }
   // The ref starts null and is assigned every render, so the placeholder
   // initializer a function initial value would need never exists.
   const followRef = useRef<(() => void) | null>(null)
   followRef.current = () => {
-    const local = listRef.current
-    if (openState === 'open' && local !== null && atBottomRef.current) {
-      const el = scrollerOf(local)
-      el.scrollTop = el.scrollHeight
-      observedTopRef.current = el.scrollTop
-      chatScroll.save(null)
-    }
+    const el = followTarget()
+    if (el !== null) pinToFloor(el)
   }
-  /** When the last pinned follow ran, so one frame's requests collapse into one. */
+  /** When the last leading follow ran, so one frame's requests share one write. */
   const lastFollowAtRef = useRef(Number.NEGATIVE_INFINITY)
   // Two layout owners ask to re-pin while the reader is pinned — the
   // virtualizer's measurement pass and the column's ResizeObserver — and each
   // request costs a scrollHeight read plus a scrollTop write. The frame's first
-  // request performs both; the rest observe the layout it already pinned.
+  // request pins immediately, so that frame paints at the floor. A later request
+  // in the same frame means the content grew after that write (the measurement
+  // pass routinely lands after the observer's), so it schedules ONE trailing
+  // follow in the next frame: that follow re-reads the height and writes only
+  // when the content moved, which lands the stream's last growth instead of
+  // dropping it. A trailing correction is only ever one frame behind a size
+  // change, never behind a painted frame the reader notices, because the leading
+  // write has already pinned this one.
   const requestFollowRef = useRef(() => {})
   requestFollowRef.current = () => {
+    const el = followTarget()
+    if (el === null) return
     const now = performance.now()
-    if (now - lastFollowAtRef.current < FOLLOW_FRAME_MS) return
-    lastFollowAtRef.current = now
-    followRef.current?.()
+    if (typeof requestAnimationFrame !== 'function' || now - lastFollowAtRef.current >= FOLLOW_FRAME_MS) {
+      lastFollowAtRef.current = now
+      pinToFloor(el)
+      return
+    }
+    if (trailingFollowRef.current !== null) return
+    trailingFollowRef.current = requestAnimationFrame(() => {
+      trailingFollowRef.current = null
+      const pending = followTarget()
+      if (pending === null || pending.scrollHeight === followedHeightRef.current) return
+      lastFollowAtRef.current = performance.now()
+      pinToFloor(pending)
+    })
   }
   // Streaming, tool disclosures, and other flow changes resize the column;
   // the sticky composer resizes outside it. This observer owns ChatView's
