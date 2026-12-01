@@ -182,6 +182,9 @@ function clientConfig(id: string, entry: string): UserConfig {
     // Plugin code is fetched outside Vite's module graph, so its own bundle
     // must carry the TS/TSX mapping consumed by browser profiling tools.
     sourcemap: true,
+    // The served artefact is what the renderer parses at every launch; keep
+    // names because cordis labels plugins by their function/class name.
+    minify: { compress: true, mangle: { keepNames: true } },
     clean: false,
     external: [...CLIENT_EXTERNALS],
     // Browser bundles inline node-idiom deps (zustand/immer read

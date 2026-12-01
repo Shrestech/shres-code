@@ -52,7 +52,7 @@ Package metadata — including the negative "not a client package" verdict — i
 
 ## The bundle route and index tap
 
-`GET`/`HEAD /plugins/<id>/client.js` serves the registered bundle from disk with `no-cache` (the rev query, not HTTP caching, anchors consistency); other methods are 405. An unknown id — or a registered row whose bundle is unreadable because it has not been built yet — answers a loud 404 rather than letting the carrier's SPA fallback ship HTML as JavaScript. The index tap injects the current graph on every index render, so a reload always boots against the live composition.
+`GET`/`HEAD /plugins/<id>/client.js` serves the registered bundle from disk; other methods are 405. The response carries the body's content hash as a strong `etag` and answers a matching `if-none-match` with an empty 304. A request whose `rev` query equals that hash names exactly these bytes, so it is answered `public, max-age=31536000, immutable` and the browser keeps the response — and the V8 code cache entry keyed on it — across launches; any other `rev` (an older page after a rebuild, a source map with no rev) keeps `no-cache`. An unknown id — or a registered row whose bundle is unreadable because it has not been built yet — answers a loud 404 rather than letting the carrier's SPA fallback ship HTML as JavaScript. The index tap injects the current graph on every index render, so a reload always boots against the live composition.
 
 ## The service
 
@@ -116,10 +116,10 @@ onGraphChanged(listener: () => void): () => void
  * a carrier that owns dispatch (the desktop host's pipes) forwards the
  * request here instead of a mounted route.
  * @param request - the forwarded bundle request.
- * @returns 405 for non-GET/HEAD, 404 for unknown ids, else the bundle bytes.
+ * @returns 405 for non-GET/HEAD, 404 for unknown ids, empty 304 when the request's validator already holds the body, else the bundle bytes with their cache validators.
  */
 async fetchBundle(request: Request): Promise<Response>
 ```
 
-Source: [`packages/client/modules/src/index.ts:183`](../../packages/client/modules/src/index.ts)
+Source: [`packages/client/modules/src/index.ts:225`](../../packages/client/modules/src/index.ts)
 <!-- END GENERATED cordis-surface -->
