@@ -39,8 +39,10 @@ function rejectStandaloneServe(): Plugin {
  * rides index.
  */
 const VENDOR_PACKAGES: ReadonlySet<string> = new Set([
-  // math
-  'katex',
+  // Math is deliberately absent: `katex` is imported dynamically on the first
+  // math node (see ui-primitives' markdown/katex.tsx), and anything listed here
+  // joins the chunk this entry statically imports — which would put the math
+  // engine back on the boot path for every session.
   // syntax highlight (@shikijs/langs is handled separately below —
   // lazy grammars must not land here)
   'shiki',
