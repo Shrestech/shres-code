@@ -14,6 +14,7 @@ import {
 } from '../src/client/SubagentCatalogAction.tsx'
 import { SubagentReadOnlyComposer } from '../src/client/SubagentReadOnlyComposer.tsx'
 import { en } from '../src/client/locales.ts'
+import type {} from '@shres-code/shres-code-subagent/client'
 
 afterEach(() => {
   cleanup()
@@ -682,16 +683,15 @@ describe('catalog projection publication', () => {
       await svc.refreshSubagents(PARENT)
       await Promise.resolve()
       await Promise.resolve()
-      render(
-        <SubagentCatalogAction
-          sessionId={PARENT}
-          useSessions={bindSnapshotSelector(svc.list)}
-          openChild={vi.fn()}
-          refresh={vi.fn()}
-          setCatalogOpen={vi.fn()}
-          t={t}
-        />,
-      )
+      const input = {
+        sessionId: PARENT,
+        useSessions: bindSnapshotSelector(svc.list),
+        openChild: vi.fn(),
+        refresh: vi.fn(),
+        setCatalogOpen: vi.fn(),
+        t,
+      } as unknown as SubagentCatalogActionProps
+      render(<SubagentCatalogAction {...input} />)
       fireEvent.click(screen.getByRole('button', { name: '1 subagent running' }))
       expect(screen.queryByText(/Renamed/)).toBeNull()
       svc.handleMuxEnvelope({
@@ -751,9 +751,9 @@ describe('sameCatalogView', () => {
       [CHILD]: { ...base.summaries[CHILD]!, parentId: 'other' as SessionId },
     })
     expect(sameCatalogView(base, moved, root)).toBe(false)
-    const reorigin = view({
-      [CHILD]: { ...base.summaries[CHILD]!, origin: undefined },
-    })
+    const clearedOrigin = { ...base.summaries[CHILD]! }
+    delete clearedOrigin.origin
+    const reorigin = view({ [CHILD]: clearedOrigin })
     expect(sameCatalogView(base, reorigin, root)).toBe(false)
     const timed = view({
       [CHILD]: {
