@@ -24,8 +24,7 @@ import {
   deriveFlat, deriveGroups, derivePinned, deriveRunning, deriveSearchResults,
   sameBrowserStructure, sameSearchList, sameSessionNode, sessionDisplayNode, UNGROUPED_KEY,
 } from './tree.ts'
-import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './rows/Rows.tsx'
-import type { RowDragProps } from './rows/Rows.tsx'
+import { ProjectRowItem, SearchResultItem, SessionNodeItem, type RowDragProps } from './rows/Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY } from './stores.ts'
 import { WorkspacePickFlow } from './WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
