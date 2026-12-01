@@ -112,13 +112,43 @@ export const serverResponseSchema = z.object({
   result: rpcResultSchema(z.unknown().optional()),
 }) as unknown as z.ZodType<ServerResponse>
 
+/**
+ * One wire value's validator: the surface a stream reader needs, structurally
+ * satisfied by a zod schema without naming zod in the carrier that uses it.
+ */
+export interface PayloadParser<T> {
+  /**
+   * Validate one wire value.
+   * @param value - the decoded JSON value.
+   * @returns the validated value.
+   */
+  parse(value: unknown): T
+}
+
+/** ServerRequest full form whose payload is the given frame type. */
+export type ServerRequestWith<T> = Omit<ServerRequest, 'payload'> & { payload: T }
+
+/**
+ * ServerRequest full form with its payload slot validated by the given frame
+ * validator in the same parse: a reader for a stream that carries one frame
+ * family validates each line once instead of parsing the envelope and then the
+ * payload separately.
+ * @param payload - validator for the frames this stream carries.
+ * @returns the full-form validator, whose parsed payload is the frame type.
+ */
+export function serverRequestSchemaWith<T>(
+  payload: PayloadParser<T>,
+): PayloadParser<ServerRequestWith<T>> {
+  return z.object({
+    type: z.literal('server-request'),
+    rpcId: rpcIdSchema,
+    method: z.string(),
+    payload: payload as z.ZodType<T>,
+  }) as unknown as PayloadParser<ServerRequestWith<T>>
+}
+
 /** ServerRequest full form (payload stays wide). */
-export const serverRequestSchema = z.object({
-  type: z.literal('server-request'),
-  rpcId: rpcIdSchema,
-  method: z.string(),
-  payload: z.unknown(),
-}) as unknown as z.ZodType<ServerRequest>
+export const serverRequestSchema: PayloadParser<ServerRequest> = serverRequestSchemaWith(z.unknown())
 
 /** ClientResponse full form (result.value stays wide). */
 export const clientResponseSchema = z.object({

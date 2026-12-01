@@ -1,14 +1,14 @@
 /** Browser API carrier: HTTP upstream plus one WebSocket per downstream event stream. */
 
-import type { ApiProxy, HostFrame, MuxFrame, RpcRequest, ServerRequest } from './api.ts'
+import type { ApiProxy, HostFrame, MuxFrame, RpcRequest } from './api.ts'
 import { AbstractApiClient } from './api.ts'
 import { hostFrameSchema, muxFrameSchema } from '@shres-code/shres-code-host-apiproxy/api/events.schema'
-import { serverRequestSchema } from '@shres-code/shres-code-host-apiproxy/api/rpc.schema'
+import { serverRequestSchemaWith } from '@shres-code/shres-code-host-apiproxy/api/rpc.schema'
+import type { PayloadParser, ServerRequestWith } from '@shres-code/shres-code-host-apiproxy/api/rpc.schema'
 import { HOST_EVENTS_PATH, MUX_EVENTS_PATH } from '../api-path.ts'
 import type { ClientTransportHooks, TransportFetch } from './transport.ts'
 
 type SocketItem<F> = { kind: 'frame'; envelope: RpcRequest<F> } | { kind: 'end' }
-type Parser<F> = { parse(value: unknown): F }
 
 /**
  * Elapsed milliseconds before a fetch-stream reader returns to the event loop.
@@ -113,9 +113,10 @@ export class WebApiClient extends AbstractApiClient {
     carrier: TransportFetch,
     path: string,
     signal: AbortSignal,
-    frameSchema: Parser<F>,
+    frameSchema: PayloadParser<F>,
     onOpen?: () => void,
   ): AsyncGenerator<RpcRequest<F>> {
+    const envelopeSchema = serverRequestSchemaWith(frameSchema)
     const response = await carrier(new URL(path, this.resolveBase()), {
       method: 'POST',
       headers: { accept: 'application/x-ndjson' },
@@ -143,18 +144,16 @@ export class WebApiClient extends AbstractApiClient {
           start = newline + 1
           newline = buffer.indexOf('\n', start)
           if (line === '') continue
-          let full: ServerRequest
-          let frame: F
+          let full: ServerRequestWith<F>
           try {
-            full = serverRequestSchema.parse(JSON.parse(line))
-            frame = frameSchema.parse(full.payload)
+            full = envelopeSchema.parse(JSON.parse(line))
           } catch (error) {
             console.error(`[client-connection] dropping malformed stream frame on ${path}:`, error)
             sliceStart = await this.yieldSlice(sliceStart)
             continue
           }
           this.onEnvelope(full)
-          yield { rpcId: full.rpcId, payload: frame }
+          yield { rpcId: full.rpcId, payload: full.payload }
           sliceStart = await this.yieldSlice(sliceStart)
         }
         buffer = start === 0 ? buffer : buffer.slice(start)
@@ -183,9 +182,10 @@ export class WebApiClient extends AbstractApiClient {
   private async *readWebSocket<F extends MuxFrame | HostFrame>(
     path: string,
     signal: AbortSignal,
-    frameSchema: Parser<F>,
+    frameSchema: PayloadParser<F>,
     onOpen?: () => void,
   ): AsyncGenerator<RpcRequest<F>> {
+    const envelopeSchema = serverRequestSchemaWith(frameSchema)
     const url = new URL(path, this.resolveBase())
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     const socket = new WebSocket(url)
@@ -198,18 +198,16 @@ export class WebApiClient extends AbstractApiClient {
     }
     const handleOpen = (): void => { onOpen?.() }
     const handleMessage = (event: MessageEvent): void => {
-      let full: ServerRequest
-      let frame: F
+      let full: ServerRequestWith<F>
       try {
         if (typeof event.data !== 'string') throw new Error('binary WebSocket frame')
-        full = serverRequestSchema.parse(JSON.parse(event.data))
-        frame = frameSchema.parse(full.payload)
+        full = envelopeSchema.parse(JSON.parse(event.data))
       } catch (error) {
         console.error(`[client-connection] dropping malformed WebSocket frame on ${path}:`, error)
         return
       }
       this.onEnvelope(full)
-      enqueue({ kind: 'frame', envelope: { rpcId: full.rpcId, payload: frame } })
+      enqueue({ kind: 'frame', envelope: { rpcId: full.rpcId, payload: full.payload } })
     }
     const handleClose = (): void => { enqueue({ kind: 'end' }) }
     const handleAbort = (): void => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { RpcId, transportError } from '../src/api/rpc.ts'
 import {
   clientRequestSchema, clientResponseSchema, rpcErrorSchema, rpcIdSchema, rpcMessageSchema,
-  rpcReceiptSchema, rpcResultSchema, serverRequestSchema, serverResponseSchema,
+  rpcReceiptSchema, rpcResultSchema, serverRequestSchema, serverRequestSchemaWith, serverResponseSchema,
 } from '../src/api/rpc.schema.ts'
 import { z } from 'zod'
 import {
@@ -126,6 +126,25 @@ describe('wire full-form schemas', () => {
     // parse is what requires a value for methods that return data.
     expect(serverResponseSchema.parse({ type: 'server-response', rpcId: 'r1', result: { ok: true } }).rpcId)
       .toBe('r1')
+  })
+})
+
+describe('serverRequestSchemaWith', () => {
+  it('validates the envelope and the frame payload in one parse', () => {
+    const frames = z.discriminatedUnion('type', [
+      z.object({ type: z.literal('session/subscribed'), sessionId: z.string(), lastSeq: z.number().int() }),
+    ])
+    const schema = serverRequestSchemaWith(frames)
+    const parsed = schema.parse({
+      type: 'server-request', rpcId: 'r1', method: 'events.mux', payload: { type: 'session/subscribed', sessionId: 's1', lastSeq: 4 },
+    })
+    expect(parsed).toEqual({
+      type: 'server-request', rpcId: 'r1', method: 'events.mux', payload: { type: 'session/subscribed', sessionId: 's1', lastSeq: 4 },
+    })
+    // The payload slot is no longer wide: a frame the stream's own schema
+    // rejects fails the same parse as a malformed envelope.
+    expect(() => schema.parse({ type: 'server-request', rpcId: 'r1', method: 'events.mux', payload: { type: 'other' } })).toThrow()
+    expect(() => schema.parse({ type: 'client-request', rpcId: 'r1', method: 'events.mux', payload: {} })).toThrow()
   })
 })
 
