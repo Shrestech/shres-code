@@ -396,7 +396,7 @@ export interface ChatNodeTurnDataInjected {
 
 /** Stable owner currency delivered to one keyed Chat business renderer. */
 export interface ChatNodeOwnerProps {
-  /** Selected Tool call, when the shared details store names one. */
+  /** Selected Tool call when the shared details store names one of this node's own calls (root or nested); otherwise absent. */
   selectedCallId?: CallId | undefined
   /** Session workspace root; Tool summaries display paths relative to it. */
   cwd?: string | undefined

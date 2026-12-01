@@ -327,14 +327,30 @@ function makeHarness(init?: Partial<ConversationSnapshot>) {
           inspectCall: nodeOwner.inspectCall,
         }
         toolOwners.push(tool)
+        // Mirrors ui-tool's row contract: one wrapper per call, root first, and
+        // data-selected only on the call the owner share names.
+        const selected = (callId: string) => (tool.selectedCallId === callId ? 'true' : undefined)
         return (
-          <div
-            data-testid={`tool-seat-${tool.callId}`}
-            data-chat-anchor-key={`call:${tool.callId}`}
-            data-chat-call-id={tool.callId}
-          >
-            {tool.toolName || '(unnamed)'}:{tool.callId}
-          </div>
+          <>
+            <div
+              data-testid={`tool-seat-${tool.callId}`}
+              data-chat-anchor-key={`call:${tool.callId}`}
+              data-chat-call-id={tool.callId}
+              data-selected={selected(tool.callId)}
+            >
+              {tool.toolName || '(unnamed)'}:{tool.callId}
+            </div>
+            {block.subCalls.map(child => (
+              <div
+                key={child.callId}
+                data-testid={`subcall-${child.callId}`}
+                data-chat-call-id={child.callId}
+                data-selected={selected(child.callId)}
+              >
+                {child.callId}
+              </div>
+            ))}
+          </>
         )
       }
       default:
@@ -380,6 +396,68 @@ function makeHarness(init?: Partial<ConversationSnapshot>) {
     set, ChatView, props, openDetails, openFile, loadOlder, inspectCall,
     chatScroll, forkAt, setSelection, toolOwners,
   }
+}
+
+/** A ResizeObserver stub whose notifications the spec delivers by hand. */
+function stubResizeObserver(): () => void {
+  let notify: (() => void) | undefined
+  class ResizeObserverStub {
+    constructor(callback: ResizeObserverCallback) {
+      notify = () => { callback([], this) }
+    }
+
+    observe = vi.fn()
+    unobserve = vi.fn()
+    disconnect = vi.fn()
+  }
+  vi.stubGlobal('ResizeObserver', ResizeObserverStub)
+  return () => { notify?.() }
+}
+
+/**
+ * Animation frames the spec flushes by hand, so a trailing follow is
+ * deterministic. The virtualizer requests frames of its own, so the queue is
+ * flushed rather than counted.
+ */
+function installFollowFrames(): { flush: () => void } {
+  const queued = new Map<number, FrameRequestCallback>()
+  let nextId = 1
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = nextId
+    nextId += 1
+    queued.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => { queued.delete(id) })
+  return {
+    flush: () => {
+      const callbacks = [...queued.values()]
+      queued.clear()
+      act(() => { for (const callback of callbacks) callback(0) })
+    },
+  }
+}
+
+/** Mount the chat view over a scrollport whose height the spec controls, pinned to the floor. */
+function pinnedChat() {
+  const h = makeHarness({ nodes: [user(1, 'q'), assistant(2, 'a')] })
+  const view = render(<h.ChatView {...h.props} />)
+  const scroller = view.container.querySelector('[class*="scroll"]') as HTMLDivElement
+  let height = 0
+  Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => height })
+  Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 300 })
+  return {
+    scroller,
+    setHeight: (value: number) => { height = value },
+    top: () => scroller.scrollTop,
+  }
+}
+
+/** The call ids the rendered Tool rows mark as selected (ui-tool's row contract). */
+function selectedRowIds(container: HTMLElement): (string | null)[] {
+  return [...container.querySelectorAll('[data-chat-call-id]')]
+    .filter(row => row.getAttribute('data-selected') === 'true')
+    .map(row => row.getAttribute('data-chat-call-id'))
 }
 
 /** Simulate reader input (any device): a delivered position that deviates
@@ -1015,6 +1093,53 @@ describe('ChatView', () => {
     expect(h.toolOwners.at(-1)?.selectedCallId).toBe('a')
   })
 
+  it('marks the selected call on its own row only, nested calls included', () => {
+    const h = makeHarness({
+      nodes: [
+        user(1, 'q'),
+        assistant(2, 'a'),
+        toolResult(3, 'a'),
+        toolResult(4, 'b'),
+        { ...toolResult(5, 'c'), subCalls: [toolResult(5, 'c:nested')] },
+      ],
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(selectedRowIds(view.container)).toEqual([])
+
+    act(() => { h.setSelection({ turnSeq: 4, callId: 'b' }) })
+    expect(selectedRowIds(view.container)).toEqual(['b'])
+
+    act(() => { h.setSelection({ turnSeq: 3, callId: 'a' }) })
+    expect(selectedRowIds(view.container)).toEqual(['a'])
+    // The seats that lost the id carry none, so the rows they render stay unmarked.
+    const latestOwners = new Map(h.toolOwners.map(owner => [owner.callId, owner]))
+    expect([...latestOwners.values()].filter(owner => owner.selectedCallId !== undefined)
+      .map(owner => owner.callId)).toEqual(['a'])
+
+    act(() => { h.setSelection({ turnSeq: 5, callId: 'c:nested' }) })
+    expect(selectedRowIds(view.container)).toEqual(['c:nested'])
+
+    act(() => { h.setSelection({ kind: 'file', path: '/tmp/report.md' }) })
+    expect(selectedRowIds(view.container)).toEqual([])
+  })
+
+  it('keeps a selected running call marked after it settles into log order', () => {
+    const h = makeHarness({
+      nodes: [user(1, 'q')],
+      runningCalls: [runningCall('r1')],
+      running: true,
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    act(() => { h.setSelection({ turnSeq: 2, callId: 'r1' }) })
+    expect(selectedRowIds(view.container)).toEqual(['r1'])
+    // The node identity changes with the lifecycle form, so the seat rebuilds
+    // its call-id set from the settled node and keeps the mark.
+    act(() => {
+      h.set({ nodes: [user(1, 'q'), toolResult(3, 'r1')], runningCalls: [], running: false })
+    })
+    expect(selectedRowIds(view.container)).toEqual(['r1'])
+  })
+
   it('hands running calls to a live Tool group', () => {
     const h = makeHarness({ runningCalls: [runningCall('r1')], running: true })
     const view = render(<h.ChatView {...h.props} />)
@@ -1242,6 +1367,60 @@ describe('ChatView', () => {
     act(() => { notify?.() })
     expect(scroller.scrollTop).toBe(200)
     expect(observe).toHaveBeenCalled()
+  })
+
+  it('lands a second size change from the same frame on the next frame', () => {
+    const frames = installFollowFrames()
+    const clock = vi.spyOn(performance, 'now')
+    let now = 50_000
+    clock.mockImplementation(() => now)
+    const notify = stubResizeObserver()
+    const chat = pinnedChat()
+    chat.setHeight(1_000)
+    chat.scroller.scrollTop = 700
+    fireEvent.scroll(chat.scroller)
+
+    // The frame's first request pins immediately, so this frame paints at the floor.
+    chat.setHeight(1_200)
+    act(() => { notify() })
+    expect(chat.top()).toBe(1_200)
+
+    // The virtualizer's measurement pass lands later in the same frame with a
+    // taller host: the pin is not dropped, it is deferred to one trailing follow.
+    now += 8
+    chat.setHeight(1_400)
+    act(() => { notify() })
+    expect(chat.top()).toBe(1_200)
+    frames.flush()
+    expect(chat.top()).toBe(1_400)
+
+    // A trailing follow over unchanged content writes nothing.
+    now += 8
+    act(() => { notify() })
+    frames.flush()
+    expect(chat.top()).toBe(1_400)
+  })
+
+  it('keeps every frame pinned when two land inside the follow window', () => {
+    // A 120 Hz display fits two frames into the 16 ms window, so alternating
+    // frames would otherwise drop their follow and leave the view short.
+    const frames = installFollowFrames()
+    const clock = vi.spyOn(performance, 'now')
+    let now = 50_000
+    clock.mockImplementation(() => now)
+    const notify = stubResizeObserver()
+    const chat = pinnedChat()
+    chat.setHeight(1_000)
+    chat.scroller.scrollTop = 700
+    fireEvent.scroll(chat.scroller)
+
+    for (const height of [1_200, 1_300, 1_450]) {
+      now += 8
+      chat.setHeight(height)
+      act(() => { notify() })
+      frames.flush()
+      expect(chat.top()).toBe(height)
+    }
   })
 
   it('entering the at-bottom threshold does not snap the remaining scroll distance', () => {

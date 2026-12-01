@@ -59,6 +59,28 @@ describe('highlightToHtml', () => {
     expect(cachedHighlightToHtml('const bound = 0', 'ts')).toBeUndefined()
   })
 
+  it('re-records a repeated pass without retaining it twice', () => {
+    const html = highlightToHtml('const repeated = 1', 'ts')
+    // The same source and hint again: the entry moves to the newest slot with
+    // one copy of its characters, so a replay still renders from the memo.
+    expect(highlightToHtml('const repeated = 1', 'ts')).toBe(html)
+    expect(cachedHighlightToHtml('const repeated = 1', 'ts')).toBe(html)
+  })
+
+  it('keeps the memo bounded by retained characters as well as entry count', { timeout: 120_000 }, () => {
+    // A fence far below the character budget, repeated, still keeps the most
+    // recent passes: the byte bound never turns a small pass into a miss.
+    const large = (serial: number): string => Array.from(
+      { length: 1_500 },
+      (_, line) => `const wide${String(line)} = '${'x'.repeat(40)}'`,
+    ).join('\n') + `\n// revision ${String(serial)}`
+    for (let serial = 0; serial < 8; serial += 1) highlightToHtml(large(serial), 'ts')
+    expect(cachedHighlightToHtml(large(7), 'ts')).toBeDefined()
+    // Eight passes of this size retain more characters than the budget allows,
+    // so the earliest is dropped even though only eight entries exist.
+    expect(cachedHighlightToHtml(large(0), 'ts')).toBeUndefined()
+  })
+
   // Importing 22 grammar modules takes longer than the default test budget under
   // coverage instrumentation, so this case owns its timeout instead of racing it.
   it('lazily loads every read-card grammar: plain first, highlighted after load', { timeout: 60_000 }, async () => {

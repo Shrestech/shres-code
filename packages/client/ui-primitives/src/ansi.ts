@@ -426,22 +426,157 @@ function resolveStyle(chunk: AnsiChunk): CSSProperties | undefined {
 }
 
 /**
- * Parse command output into styled spans grouped by line.
- * @param text - raw output text, which may contain ANSI escape sequences.
- * @returns one entry per output line (always at least one, possibly empty).
+ * Parse sanitized display lines into styled spans grouped by line, in one anser
+ * pass over the joined text so a run left open at a line end colors the lines
+ * after it.
+ * @param lines - sanitized display lines, in order.
+ * @param entry - SGR state in force before the first line, so a window that
+ *   starts mid-output keeps the run the output had opened.
+ * @returns one entry per line (always at least one, possibly empty).
  */
-export function parseAnsiLines(text: string): AnsiLine[] {
+function parseLines(lines: readonly string[], entry: SgrState): AnsiLine[] {
   let current: AnsiSpan[] = []
-  const lines: AnsiSpan[][] = [current]
-  for (const chunk of Anser.ansiToJson(sanitize(text), { json: true, remove_empty: true })) {
+  const parsed: AnsiSpan[][] = [current]
+  const text = openSgr(entry) + lines.join('\n')
+  for (const chunk of Anser.ansiToJson(text, { json: true, remove_empty: true })) {
     const style = resolveStyle(chunk)
     for (const [index, part] of chunk.content.split('\n').entries()) {
       if (index > 0) {
         current = []
-        lines.push(current)
+        parsed.push(current)
       }
       if (part !== '') current.push({ text: part, style })
     }
   }
-  return lines
+  return parsed
+}
+
+/** Head and tail line counts to parse; the caller derives them from the display line count. */
+export interface AnsiWindow {
+  /** Lines parsed from the start of the output. */
+  head: number
+  /** Lines parsed from the end of the output. */
+  tail: number
+}
+
+/** The parsed form of one command output as a capped surface draws it. */
+export interface AnsiOutput {
+  /** Display lines after the trailing terminator is dropped. */
+  total: number
+  /** Whether any character in the output is visible; whitespace and escape sequences are not. */
+  hasVisible: boolean
+  /** Parsed head slice, in output order. */
+  head: AnsiLine[]
+  /** Parsed tail slice, in output order; empty unless the window asked for one. */
+  tail: AnsiLine[]
+}
+
+/** Any CSI sequence: parameters, intermediate bytes, and a final byte. */
+const CSI_SEQUENCE = /\u001b\[[\u0030-\u003f]*[\u0020-\u002f]*[\u0040-\u007e]/g
+
+/**
+ * The characters one raw display line paints, free of every escape this model
+ * handles. Cursor movements replay first, so `abc\r   ` comes out as the three
+ * blanks a terminal shows rather than as the text it overwrote.
+ * @param line - one raw display line.
+ * @returns the line's drawn characters, whitespace included.
+ */
+function paintedChars(line: string): string {
+  return sanitize(line).replace(CSI_SEQUENCE, '')
+}
+
+/** A full SGR reset (`\u001b[m` or `\u001b[0m`), which returns every attribute to the default. */
+const FULL_RESET = /\u001b\[(?:0|)m/
+
+/**
+ * Lines the SGR carry folds back from the tail window: more than a screenful,
+ * and a fixed ceiling so a capped view never walks a whole log to color its last
+ * rows. A run opened above this horizon does not tint the tail.
+ */
+const CARRY_HORIZON_LINES = 4_000
+
+/**
+ * Index of the last full reset within the carry horizon before `end`, or the
+ * horizon itself when there is none.
+ * @param lines - raw display lines, in output order.
+ * @param end - index of the line whose entry state is wanted.
+ * @returns the line the SGR fold starts from.
+ */
+function resetIndexBefore(lines: readonly string[], end: number): number {
+  const horizon = Math.max(0, end - CARRY_HORIZON_LINES)
+  const scanned = lines.slice(horizon, end).reverse()
+  for (const [offset, line] of scanned.entries()) {
+    if (FULL_RESET.test(line)) return end - 1 - offset
+  }
+  return horizon
+}
+
+/**
+ * SGR state in force when one display line begins, so a run opened above a
+ * skipped window still colors the lines it covers. Raw lines need no replay
+ * here: a replayed line ends in the state its own sequences fold to, and an
+ * escape sequence never spans a line break.
+ *
+ * The fold starts at the window's last full reset, which line-oriented tools
+ * emit on every row, so a capped view costs one backward scan over cheap
+ * per-line tests instead of a sequence walk over the whole output.
+ * @param lines - raw display lines, in output order.
+ * @param end - index of the line whose entry state is wanted.
+ * @returns the state in force before that line.
+ */
+function sgrBefore(lines: readonly string[], end: number): SgrState {
+  let sgr = SGR_NONE
+  for (const line of lines.slice(resetIndexBefore(lines, end), end)) {
+    if (!line.includes('\u001b[')) continue
+    for (const match of line.matchAll(SGR_SEQUENCE)) sgr = foldSgr(sgr, String(match[1]))
+  }
+  return sgr
+}
+
+/**
+ * Sanitize one window of raw display lines into the lines anser reads.
+ * @param lines - raw display lines, in output order.
+ * @returns the sanitized lines, cursor movements replayed from the window's start.
+ */
+function sanitizeLines(lines: readonly string[]): string[] {
+  return sanitize(lines.join('\n')).split('\n')
+}
+
+/**
+ * Parse command output into the slices a capped surface draws. The text is
+ * split into lines before any escape handling, so only the named window reaches
+ * the sanitizer and anser: a height-capped block leaves the hidden middle
+ * unparsed, and a surface that shows every line parses all of them.
+ *
+ * One consequence follows from that bound: a line break inside an escape
+ * sequence is not folded away, since the split has already happened. Coloring is
+ * not affected — the tail window is seeded with the SGR state the skipped lines
+ * fold to, so a run opened above the hidden middle still tints it.
+ * @param text - raw output text, which may contain ANSI escape sequences.
+ * @param window - names the head and tail line counts once the display line
+ *   count (terminator already dropped) is known.
+ * @returns the display line count, whether anything is visible, and the parsed slices.
+ */
+export function parseAnsiOutput(text: string, window: (total: number) => AnsiWindow): AnsiOutput {
+  const all = text.split('\n')
+  // A command's output ends with a newline; that terminator is not an extra
+  // blank line to draw or to count against a height cap. The check runs on what
+  // the last line DRAWS rather than on the raw characters, because a reset after
+  // the final newline (`line\n\u001b[0m`) leaves the string not ending in one
+  // while still drawing nothing. A final line holding only whitespace is text the
+  // command printed, so it survives, as does a genuinely blank line from the
+  // double newline.
+  const last = all[all.length - 1]
+  const terminated = all.length > 1 && last !== undefined && paintedChars(last) === ''
+  const lines = terminated ? all.slice(0, -1) : all
+  const { head, tail } = window(lines.length)
+  const tailStart = lines.length - tail
+  return {
+    total: lines.length,
+    hasVisible: lines.some(line => /[^\s]/.test(paintedChars(line))),
+    head: parseLines(sanitizeLines(lines.slice(0, head)), SGR_NONE),
+    tail: tail === 0
+      ? []
+      : parseLines(sanitizeLines(lines.slice(tailStart)), sgrBefore(lines, tailStart)),
+  }
 }

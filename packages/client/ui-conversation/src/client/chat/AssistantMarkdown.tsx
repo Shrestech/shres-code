@@ -9,7 +9,7 @@
 // their branch action is enabled only when the node is also the completed
 // turn's transcript tail. Think / tool-head-only nodes stay chrome-free.
 
-import { memo, useMemo } from 'react'
+import { memo, useCallback, useMemo } from 'react'
 import type { ReactNode } from 'react'
 import type { AssistantBlock } from '@shres-code/shres-code-client-runtime/client'
 import { JsonBlock, MarkdownText } from '@shres-code/shres-code-client-ui-primitives'
@@ -56,6 +56,30 @@ function hostedLabel(block: Extract<AssistantBlock, { kind: 'server-tool-call' }
   return category + ' · ' + operation
 }
 
+/**
+ * One reasoning disclosure. It subscribes to its own expansion flag, so opening
+ * or closing any Think row re-renders that row alone instead of every mounted
+ * assistant body.
+ */
+const ReasoningEntry = memo(function ReasoningEntry({
+  rowKey, text, running, t, useStore, actions,
+}: {
+  /** Chat-row viewing key addressing this block's disclosure state. */
+  rowKey: string
+  text: string
+  /** This block is the streaming tail. */
+  running: boolean
+  t: ChatViewSlotProps['t']
+  useStore: PropsStore<ChatRowViewingStore>['useStore']
+  actions: PropsStore<ChatRowViewingStore>['actions']
+}) {
+  const expanded = useStore(state => state.expanded[rowKey] === true)
+  const onToggle = useCallback(() => {
+    actions.setExpanded(rowKey, !expanded)
+  }, [actions, expanded, rowKey])
+  return <ReasoningRow text={text} running={running} t={t} expanded={expanded} onToggle={onToggle} />
+})
+
 /** Assistant prose, reasoning, provider-hosted calls, and extension blocks in transcript order. */
 export const AssistantMarkdown = memo(function AssistantMarkdown({
   nodeKey, blocks, streaming, interrupted, loadImage, mentions, t, useStore, actions,
@@ -65,7 +89,6 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
   // per render would rebuild MarkdownText's component table every chunk.
   const codeLabels = useMemo(() => ({ copyLabel: t('copy'), copiedLabel: t('copied') }), [t])
   const last = blocks.length - 1
-  const expandedRows = useStore(state => state.expanded)
   // Tool-call heads render as tool rows in the chat view's grouping pass, so
   // a node that is only those heads (or empty) would paint an empty root
   // between tool groups — skip the shell unless something visible remains.
@@ -90,19 +113,17 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
         )
         break
       case 'reasoning':
-        {
-          const rowKey = chatRowViewingKey(nodeKey, `reasoning:${i}`)
-          rendered.push(
-            <ReasoningRow
-              key={i}
-              text={block.text}
-              running={streaming && i === last}
-              t={t}
-              expanded={expandedRows[rowKey] === true}
-              onToggle={() => { actions.setExpanded(rowKey, expandedRows[rowKey] !== true) }}
-            />,
-          )
-        }
+        rendered.push(
+          <ReasoningEntry
+            key={i}
+            rowKey={chatRowViewingKey(nodeKey, `reasoning:${i}`)}
+            text={block.text}
+            running={streaming && i === last}
+            t={t}
+            useStore={useStore}
+            actions={actions}
+          />,
+        )
         break
       case 'image': {
         // Consecutive image blocks share one gallery so several images tile

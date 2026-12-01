@@ -1,11 +1,21 @@
-// parseAnsiLines, the ANSI model behind TerminalBlock: anser's SGR runs
+// parseAnsiOutput, the ANSI model behind TerminalBlock: anser's SGR runs
 // resolved into inline styles and folded into per-line span arrays, with every
 // escape and control character that carries no color removed first. The DOM
 // side of the same model (which runs get a span wrapper) is in
 // terminal-block.spec.tsx.
 
 import { describe, expect, it } from 'vitest'
-import { parseAnsiLines } from '../src/ansi.ts'
+import { parseAnsiOutput, type AnsiLine } from '../src/ansi.ts'
+
+/**
+ * Every display line of an uncapped parse — the same view the surface draws when
+ * it shows the whole output, with the output terminator already dropped.
+ * @param text - raw output text.
+ * @returns one entry per display line.
+ */
+function parseAnsiLines(text: string): AnsiLine[] {
+  return parseAnsiOutput(text, total => ({ head: total, tail: 0 })).head
+}
 
 const ESC = '\u001b'
 const BS = '\u0008'
@@ -176,10 +186,11 @@ describe('parseAnsiLines: carriage returns', () => {
   })
 
   it('preserves both lines of a CRLF pair instead of treating it as a redraw', () => {
+    // The trailing newline is the output terminator, which the display-line
+    // model drops before it reports lines, so the pair is the whole result.
     expect(parseAnsiLines('a\r\r\nb\r\n')).toEqual([
       [{ text: 'a', style: undefined }],
       [{ text: 'b', style: undefined }],
-      [],
     ])
   })
 

@@ -257,7 +257,19 @@ const warmupTimer = setTimeout(() => { highlighter() }, 0)
  * distinct fences and none of these entries is needed after the row is gone.
  */
 const CACHE_LIMIT = 32
+
+/**
+ * Characters the memo may retain across all entries — the source embedded in
+ * each key plus its markup. The entry count alone bounds nothing useful: a
+ * handful of large fences reach several megabytes of retained strings, and the
+ * memo only has to serve rows the virtual window can bring back. The budget is
+ * a fixed heuristics constant, not a deployment tunable.
+ */
+const CACHE_CHAR_LIMIT = 1_000_000
+
 const cache = new Map<string, string>()
+/** Characters currently retained by {@link cache}; every mutation keeps it in step. */
+let cacheChars = 0
 
 /** The memo key for one source and language hint. */
 function cacheKey(code: string, lang: string | undefined): string {
@@ -276,17 +288,37 @@ export function cachedHighlightToHtml(code: string, lang: string | undefined): s
 }
 
 /**
- * Record one finished pass, dropping the oldest entry past {@link CACHE_LIMIT}.
+ * Drop the oldest entries until both the entry and character budgets hold.
+ * @param retained - the cache's current entries, oldest first.
+ */
+function evictOldest(retained: Iterable<[string, string]>): void {
+  for (const [key, html] of retained) {
+    if (cache.size <= CACHE_LIMIT && cacheChars <= CACHE_CHAR_LIMIT) return
+    cache.delete(key)
+    cacheChars -= key.length + html.length
+  }
+}
+
+/**
+ * Record one finished pass, dropping the oldest entries past {@link CACHE_LIMIT}
+ * or {@link CACHE_CHAR_LIMIT}. A single pass larger than the whole character
+ * budget is the last entry left when the eviction pass runs out of older
+ * entries, so it is returned to its caller and not retained.
  * @param code - the source text the pass ran on.
  * @param lang - the language hint the pass used.
  * @param html - the markup the pass produced.
  */
 function rememberHighlight(code: string, lang: string | undefined, html: string): void {
   const key = cacheKey(code, lang)
-  cache.delete(key)
+  const chars = key.length + html.length
+  const previous = cache.get(key)
+  if (previous !== undefined) {
+    cache.delete(key)
+    cacheChars -= key.length + previous.length
+  }
   cache.set(key, html)
-  const oldest = cache.keys().next()
-  if (cache.size > CACHE_LIMIT && !oldest.done) cache.delete(oldest.value)
+  cacheChars += chars
+  evictOldest([...cache.entries()])
 }
 
 /**

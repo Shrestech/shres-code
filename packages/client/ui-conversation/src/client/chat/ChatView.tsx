@@ -6,7 +6,10 @@
 // Scroll: when nested under `[data-conversation-scroll]` (active conversation
 // column), that host is the scrollport and this view is flow content; when
 // mounted alone (unit tests), `.scroll` owns overflow. Bottom-follow and
-// prepend anchoring always target the resolved scrollport.
+// prepend anchoring always target the resolved scrollport. While the reader is
+// pinned, the virtualizer's measurement pass and the column's ResizeObserver
+// both ask to re-pin; one frame's requests share a single scrollHeight read and
+// scrollTop write.
 //
 // Render economics: order changes only when rows enter, leave or move. Each
 // ChatNodeSeat subscribes to one Node key, so Assistant deltas and Tool
@@ -24,6 +27,12 @@ import css from './ChatView.module.css'
 
 const FOLLOW_THRESHOLD = 24
 const COLUMN_GAP = 16
+/**
+ * One animation frame. Two layout owners request a pinned-bottom follow in the
+ * same frame; the first performs its scrollHeight read and scrollTop write and
+ * the rest reuse it. A scheduling heuristic, not a deployment setting.
+ */
+const FOLLOW_FRAME_MS = 16
 
 /** Active column host when present; otherwise the view-local scroller. */
 function scrollerOf(from: HTMLElement): HTMLElement {
@@ -151,7 +160,6 @@ export function ChatView({
   const openError = useSession(s => s.openError)
   const hasMore = useSession(s => s.hasMore)
   const loadingOlder = useSession(s => s.loadingOlder)
-  const selectedCallId = useStore(s => (s.selection !== null && 'callId' in s.selection ? s.selection.callId : undefined))
 
   const pendingSteering = useMemo(
     () => inbox.filter(item => item.placement === 'steering'),
@@ -230,19 +238,15 @@ export function ChatView({
     overscan: virtual.overscanRows,
     scrollMargin: virtualPrefixHeight,
     scrollEndThreshold: FOLLOW_THRESHOLD,
-    onChange: (instance, sync) => {
+    onChange: (_instance, sync) => {
       // The composer seat is a real sibling after the virtual window. TanStack
       // can therefore finish measuring rows while its own virtual range is
       // already at the end but the host still has a non-virtual suffix. Keep
-      // the host's actual floor authoritative while the reader is pinned.
+      // the host's actual floor authoritative while the reader is pinned;
+      // requestFollow reuses the column observer's follow when this measurement
+      // pass and that callback land in the same frame.
       if (!virtualizationEnabled || sync || !atBottomRef.current) return
-      const el = instance.scrollElement
-      if (el === null) return
-      const floor = Math.max(0, el.scrollHeight - el.clientHeight)
-      if (Math.abs(el.scrollTop - floor) > 0.5) {
-        el.scrollTop = floor
-        observedTopRef.current = el.scrollTop
-      }
+      requestFollowRef.current()
     },
   })
   const virtualItems = virtualizationEnabled ? rowVirtualizer.getVirtualItems() : []
@@ -452,6 +456,7 @@ export function ChatView({
 
   useEffect(() => () => {
     if (restoreFrameRef.current !== null) cancelAnimationFrame(restoreFrameRef.current)
+    if (trailingFollowRef.current !== null) cancelAnimationFrame(trailingFollowRef.current)
   }, [])
 
   const onScrollRef = useRef(() => {})
@@ -514,17 +519,61 @@ export function ChatView({
     }
   }, [])
 
+  /** The scrollport to pin, when this view is open, mounted, and following. */
+  const followTarget = (): HTMLElement | null => {
+    const local = listRef.current
+    if (openState !== 'open' || local === null || !atBottomRef.current) return null
+    return scrollerOf(local)
+  }
+  /** Height the last pinned write covered, so a trailing follow can skip unchanged content. */
+  const followedHeightRef = useRef(0)
+  /** The pending trailing follow, coalescing every later request in one frame. */
+  const trailingFollowRef = useRef<number | null>(null)
+  /** Pin the reader to the floor and record the position the browser delivers. */
+  const pinToFloor = (el: HTMLElement): void => {
+    followedHeightRef.current = el.scrollHeight
+    el.scrollTop = followedHeightRef.current
+    observedTopRef.current = el.scrollTop
+    chatScroll.save(null)
+  }
   // The ref starts null and is assigned every render, so the placeholder
   // initializer a function initial value would need never exists.
   const followRef = useRef<(() => void) | null>(null)
   followRef.current = () => {
-    const local = listRef.current
-    if (openState === 'open' && local !== null && atBottomRef.current) {
-      const el = scrollerOf(local)
-      el.scrollTop = el.scrollHeight
-      observedTopRef.current = el.scrollTop
-      chatScroll.save(null)
+    const el = followTarget()
+    if (el !== null) pinToFloor(el)
+  }
+  /** When the last leading follow ran, so one frame's requests share one write. */
+  const lastFollowAtRef = useRef(Number.NEGATIVE_INFINITY)
+  // Two layout owners ask to re-pin while the reader is pinned — the
+  // virtualizer's measurement pass and the column's ResizeObserver — and each
+  // request costs a scrollHeight read plus a scrollTop write. The frame's first
+  // request pins immediately, so that frame paints at the floor. A later request
+  // in the same frame means the content grew after that write (the measurement
+  // pass routinely lands after the observer's), so it schedules ONE trailing
+  // follow in the next frame: that follow re-reads the height and writes only
+  // when the content moved, which lands the stream's last growth instead of
+  // dropping it. A trailing correction is only ever one frame behind a size
+  // change, never behind a painted frame the reader notices, because the leading
+  // write has already pinned this one.
+  const requestFollowRef = useRef(() => {})
+  requestFollowRef.current = () => {
+    const el = followTarget()
+    if (el === null) return
+    const now = performance.now()
+    if (typeof requestAnimationFrame !== 'function' || now - lastFollowAtRef.current >= FOLLOW_FRAME_MS) {
+      lastFollowAtRef.current = now
+      pinToFloor(el)
+      return
     }
+    if (trailingFollowRef.current !== null) return
+    trailingFollowRef.current = requestAnimationFrame(() => {
+      trailingFollowRef.current = null
+      const pending = followTarget()
+      if (pending === null || pending.scrollHeight === followedHeightRef.current) return
+      lastFollowAtRef.current = performance.now()
+      pinToFloor(pending)
+    })
   }
   // Streaming, tool disclosures, and other flow changes resize the column;
   // the sticky composer resizes outside it. This observer owns ChatView's
@@ -539,7 +588,7 @@ export function ChatView({
     const updatePrefix = (): void => {
       const measured = prefix?.offsetHeight ?? 0
       setVirtualPrefixHeight(previous => previous === measured ? previous : measured)
-      followRef.current?.()
+      requestFollowRef.current()
     }
     const observer = new ResizeObserver(updatePrefix)
     observer.observe(column)
@@ -594,7 +643,7 @@ export function ChatView({
       key={nodeKey}
       nodeKey={nodeKey}
       useSession={useSession}
-      selectedCallId={selectedCallId}
+      useStore={useStore}
       cwd={cwd}
       openFile={openFile}
       inspectCall={inspectCall}
