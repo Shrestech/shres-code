@@ -4,17 +4,18 @@
 // plain fallback for everything else. Chrome (language banner + copy) matches
 // deepsuite `@deepseek/md` code blocks; token colors stay on `--shiki-*`.
 //
-// Highlighting is scheduled after the commit that produces the block, one
-// fence per idle slice: a settled reply with many fences then costs one short
-// task each instead of a single commit that typesets every fence. Source above
-// DEFAULT_HIGHLIGHT_MAX_CHARS stays plain, because shiki's markup is an order of
+// Highlighting is scheduled after the commit that produces the block, one fence
+// per idle slice, so a settled reply with many fences costs one short task each
+// instead of a single commit that typesets every fence; a fence already in the
+// highlighter's memo renders its markup in the commit. Source above
+// HIGHLIGHT_MAX_CHARS stays plain, because shiki's markup is an order of
 // magnitude larger than its input and tokenizing it is the long task this
 // scheduling exists to avoid.
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import clsx from 'clsx'
 import { writeClipboard } from '../clipboard.ts'
-import { grammarLoadCount, highlightToHtml, subscribeGrammarLoaded } from './highlight.ts'
+import { cachedHighlightToHtml, grammarLoadCount, highlightToHtml, subscribeGrammarLoaded } from './highlight.ts'
 import css from './CodeBlock.module.css'
 
 /**
@@ -24,7 +25,7 @@ import css from './CodeBlock.module.css'
  * milliseconds. The text stays selectable, searchable, and copyable either
  * way; only the token colors are dropped.
  */
-const DEFAULT_HIGHLIGHT_MAX_CHARS = 40_000
+const HIGHLIGHT_MAX_CHARS = 40_000
 
 /** Forced idle-callback deadline, so a busy browser still upgrades a fence. */
 const HIGHLIGHT_IDLE_TIMEOUT_MS = 1_000
@@ -40,12 +41,6 @@ export interface CodeBlockProps {
   copyLabel?: string | undefined
   /** Copy-button label during the post-copy confirmation window. */
   copiedLabel?: string | undefined
-  /**
-   * Longest source that highlights (default 40,000 characters); longer source
-   * renders plain. A deployment with unusually large snippets can raise it,
-   * at the cost of the longer task each fence then takes.
-   */
-  maxHighlightChars?: number | undefined
 }
 
 /** One finished highlight pass, keyed by the input it was computed for. */
@@ -83,7 +78,6 @@ export function CodeBlock({
   className,
   copyLabel = 'Copy',
   copiedLabel = 'Copied',
-  maxHighlightChars = DEFAULT_HIGHLIGHT_MAX_CHARS,
 }: CodeBlockProps) {
   const trimmed = code.endsWith('\n') ? code.slice(0, -1) : code
   // Re-render when a lazy grammar finishes loading, so a fence that showed plain
@@ -91,21 +85,32 @@ export function CodeBlock({
   // snapshot value is opaque; only its change across renders drives the memo.
   const loaded = useSyncExternalStore(subscribeGrammarLoaded, grammarLoadCount, grammarLoadCount)
   const [result, setResult] = useState<HighlightResult | null>(null)
-  // A finished pass is reused only while it still describes this block: new
-  // source, a new language, or a newly loaded grammar retries the highlight.
-  const done = result !== null && result.text === trimmed && result.lang === lang && result.loaded === loaded
-  const highlightable = lang !== undefined && trimmed.length <= maxHighlightChars
+  // A remount or a repeated fence renders the memoized markup in the commit.
+  const remembered = cachedHighlightToHtml(trimmed, lang)
+  // The last pass for this exact source and language, whatever grammar load count
+  // it ran under: it keeps rendering while a re-pass runs, so a lazy grammar
+  // loading elsewhere in the session never flashes a highlighted fence plain.
+  const previous = result !== null && result.text === trimmed && result.lang === lang ? result.html : undefined
+  const current = result !== null && result.text === trimmed && result.lang === lang && result.loaded === loaded
+  const highlightable = lang !== undefined && trimmed.length <= HIGHLIGHT_MAX_CHARS
+  const queued = highlightable && remembered === undefined && !current
   useEffect(() => {
-    // Nothing to do for plain blocks (no grammar hint, or over the size cap).
-    if (!highlightable || done) return
-    return scheduleIdle(() => {
+    // Nothing to queue for plain blocks (no grammar hint, or over the size cap).
+    if (!queued) return
+    let cancelled = false
+    const cancel = scheduleIdle(() => {
+      if (cancelled) return
       // `undefined` is a real answer — no grammar for this label, or its lazy
       // grammar is still importing — and recording it stops the retry until the
       // load count or the source changes.
       setResult({ text: trimmed, lang, loaded, html: highlightToHtml(trimmed, lang) })
     })
-  }, [trimmed, lang, loaded, highlightable, done])
-  const html = done ? result.html : undefined
+    return () => {
+      cancelled = true
+      cancel()
+    }
+  }, [trimmed, lang, loaded, queued])
+  const html = remembered ?? previous
   const rootRef = useRef<HTMLDivElement>(null)
   const [copied, setCopied] = useState(false)
 
@@ -138,7 +143,7 @@ export function CodeBlock({
       className={clsx(css.block, 'md-code-block', className)}
       // Marks a block whose highlight is still queued, so a test (and the
       // stress harness) can await the steady state instead of guessing frames.
-      data-highlight-pending={highlightable && !done ? '' : undefined}
+      data-highlight-pending={queued ? '' : undefined}
     >
       <div className={css.bannerWrap}>
         <div className={css.banner}>

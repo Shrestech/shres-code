@@ -6,6 +6,8 @@
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CodeBlock } from '../src/markdown/CodeBlock.tsx'
+import { highlightToHtml } from '../src/markdown/highlight.ts'
+import { awaitHighlighted } from './highlight-ready.ts'
 
 afterEach(cleanup)
 
@@ -17,6 +19,21 @@ describe('CodeBlock with a lazily loaded grammar', () => {
     expect(view.container.querySelector('pre.shiki')).toBeNull()
     expect(view.container.querySelector('[data-highlight-pending]')).not.toBeNull()
     await expect.poll(() => view.container.querySelector('pre.shiki'), { timeout: 15_000 }).not.toBeNull()
+    expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
+  })
+
+  it('keeps a highlighted fence on screen while another language loads', async () => {
+    // An eager grammar first: highlighted, and remembered by the highlighter.
+    const view = render(<CodeBlock code={'const grammarFlash = 1'} lang="ts" />)
+    await awaitHighlighted(view.container)
+    expect(view.container.querySelector('pre.shiki')).not.toBeNull()
+    // A different fence's language finishes importing, which moves the grammar
+    // load count every CodeBlock subscribes to. This fence keeps its markup
+    // instead of falling back to plain while a re-pass runs.
+    await expect.poll(() => highlightToHtml('x', 'toml'), { timeout: 15_000 }).toContain('shiki')
+    view.rerender(<CodeBlock code={'const grammarFlash = 1'} lang="ts" />)
+    expect(view.container.querySelector('pre.shiki')).not.toBeNull()
+    expect(view.container.querySelector('pre:not(.shiki)')).toBeNull()
     expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
   })
 })
