@@ -1,23 +1,22 @@
 // @vitest-environment jsdom
-// A fence whose language loads lazily: the deferred pass runs before the grammar
-// registers, records no highlight, and retries once the grammar load count moves
-// — the same plain-then-highlight shape the grammar loader defines, now behind
-// the idle-scheduled pass. This file must not warm the grammars first.
+// A fence whose language loads lazily: the scheduled highlight pass and the
+// grammar import race, and whichever finishes last produces the highlighted
+// block — the pass records "no grammar yet" and retries when the grammar's load
+// count moves. This file must not warm any grammar first.
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CodeBlock } from '../src/markdown/CodeBlock.tsx'
-import { awaitHighlighted } from './highlight-ready.ts'
 
 afterEach(cleanup)
 
 describe('CodeBlock with a lazily loaded grammar', () => {
-  it('stays plain until the grammar registers, then highlights', async () => {
+  it('starts plain and ends highlighted once the grammar registers', async () => {
     const view = render(<CodeBlock code={'def f(): pass'} lang="py" />)
+    // The settling commit is plain: the highlight pass is queued, and the
+    // grammar it needs has not been imported yet.
     expect(view.container.querySelector('pre.shiki')).toBeNull()
-    await awaitHighlighted(view.container)
-    // The first pass had no grammar to highlight with, so the block is plain...
-    expect(view.container.querySelector('pre.shiki')).toBeNull()
-    // ...until the grammar registers, which retries the scheduled pass.
+    expect(view.container.querySelector('[data-highlight-pending]')).not.toBeNull()
     await expect.poll(() => view.container.querySelector('pre.shiki'), { timeout: 15_000 }).not.toBeNull()
+    expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
   })
 })
