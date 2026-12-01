@@ -12,6 +12,19 @@ import { parseGfm } from '../src/markdown/parse.ts'
 import { awaitKatexEngine } from './katex-ready.tsx'
 
 afterEach(cleanup)
+
+/**
+ * A grammar that records the source it is handed, so a test can assert which
+ * frames re-parse the tail and which extend it in place.
+ * @param calls - collects each parsed source text.
+ * @returns the recording grammar.
+ */
+function recording(calls: string[]): (text: string) => Root {
+  return (text: string): Root => {
+    calls.push(text)
+    return parseGfm(text)
+  }
+}
 // The settle-after-streaming case renders math, which needs the on-demand engine.
 beforeAll(awaitKatexEngine)
 
@@ -210,6 +223,116 @@ describe('freeze dynamics around frontier-sensitive constructs', () => {
     const after = parser.update(text)
     const frozenList = after.frozen.find(block => block.node.type === 'list')?.node
     expect(frozenList?.type === 'list' && frozenList.children).toHaveLength(3)
+  })
+
+  it('extends an open fence in place instead of re-parsing its body', () => {
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = 'p1.\n\n```ts\nconst a = 1'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    for (const line of ['\nconst b = 2', '\n\nconst c = 3', '\n// tail']) {
+      text += line
+      const grown = parser.update(text)
+      // The fence swallows the appended lines, so the tail body is extended from
+      // the parsed block rather than re-parsed.
+      expect(calls).toHaveLength(parsesAfterFirstFrame)
+      const last = grown.tail[grown.tail.length - 1]
+      expect(last?.node.type === 'code' && last.node.value).toBe(text.slice(text.indexOf('const a = 1')))
+    }
+    // The frame that brings the closing fence parses the tail once more.
+    text += '\n```\n\nafter.'
+    const closed = parser.update(text)
+    expect(calls).toHaveLength(parsesAfterFirstFrame + 1)
+    expect(closed.tail.map(block => block.node.type)).toEqual(['code', 'paragraph'])
+  })
+
+  it('renders an extended fence exactly like a fresh mount at every prefix', () => {
+    const body = Array.from({ length: 24 }, (_, index) => 'row ' + String(index))
+    const doc = 'Intro paragraph.\n\n' + '```ts\n' + body.join('\n') + '\n```\n\nOutro paragraph.\n'
+    const live = render(<MarkdownText text="" streaming />)
+    for (let end = 5; end < doc.length + 5; end += 5) {
+      const prefix = doc.slice(0, Math.min(end, doc.length))
+      live.rerender(<MarkdownText text={prefix} streaming />)
+      const fresh = render(<MarkdownText text={prefix} streaming />)
+      expect(live.container.innerHTML).toBe(fresh.container.innerHTML)
+      fresh.unmount()
+    }
+    live.unmount()
+  })
+
+  it('keeps fast-pathing a body that only resembles a closing fence', () => {
+    // Inside a tilde fence a backtick line is literal, and trailing spaces on a
+    // marker line still close the fence only when the marker matches.
+    const doc = ['~~~ts', 'before', '```', 'middle', '   ', 'after', '~~~', '', 'outro'].join('\n')
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = '~~~ts\nbefore'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    for (const line of ['\n```', '\nmiddle', '\n   ', '\nafter']) {
+      text += line
+      parser.update(text)
+      expect(calls).toHaveLength(parsesAfterFirstFrame)
+    }
+    // The matching closing fence hands the tail back to the grammar.
+    text += '\n~~~\n\noutro'
+    parser.update(text)
+    expect(calls).toHaveLength(parsesAfterFirstFrame + 1)
+    const live = render(<MarkdownText text="" streaming />)
+    for (let end = 1; end < doc.length + 1; end += 1) {
+      const prefix = doc.slice(0, Math.min(end, doc.length))
+      live.rerender(<MarkdownText text={prefix} streaming />)
+      const fresh = render(<MarkdownText text={prefix} streaming />)
+      expect(live.container.innerHTML).toBe(fresh.container.innerHTML)
+      fresh.unmount()
+    }
+    live.unmount()
+  })
+
+  it('judges fence-like body lines without handing the tail back to the grammar', () => {
+    // Every line here looks like a closing fence at some prefix and is literal
+    // text in the end: four spaces of indent, a tab after a marker, and a marker
+    // resumed after trailing space.
+    const doc = ['```ts', 'line one', '    four spaces', '\tx', '`\t', '`x', '`` `', 'tail', '```', '', 'outro'].join('\n')
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = '```ts\nline one'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    for (const piece of ['\n    four', ' spaces', '\n\tx', '\n`\t', '\n`x', '\n`` `', '\ntail']) {
+      text += piece
+      parser.update(text)
+    }
+    // None of the fence-like lines closed the block, so the body extended in place.
+    expect(calls).toHaveLength(parsesAfterFirstFrame)
+    const live = render(<MarkdownText text="" streaming />)
+    for (let end = 1; end < doc.length + 1; end += 1) {
+      const prefix = doc.slice(0, Math.min(end, doc.length))
+      live.rerender(<MarkdownText text={prefix} streaming />)
+      const fresh = render(<MarkdownText text={prefix} streaming />)
+      expect(live.container.innerHTML).toBe(fresh.container.innerHTML)
+      fresh.unmount()
+    }
+    live.unmount()
+  })
+
+  it('keeps re-parsing when the tail is not an open fence', () => {
+    // Indented code has no fence line to extend, and a fence with no body line
+    // yet has nothing to append to: both stay on the parsed path.
+    const indented: string[] = []
+    const indentedParser = new IncrementalMarkdownParser(recording(indented))
+    indentedParser.update('    indented line')
+    indentedParser.update('    indented line\n    second')
+    expect(indented.length).toBe(2)
+
+    const bare: string[] = []
+    const bareParser = new IncrementalMarkdownParser(recording(bare))
+    bareParser.update('```ts')
+    bareParser.update('```ts')
+    expect(bare.length).toBe(1)
+    bareParser.update('```ts\nfirst line')
+    expect(bare.length).toBe(2)
   })
 
   it('keeps every previously frozen key as a stable prefix across the stream', () => {
