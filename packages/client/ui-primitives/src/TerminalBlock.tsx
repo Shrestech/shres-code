@@ -7,7 +7,7 @@
 
 import { useCallback, useMemo, useState } from 'react'
 import clsx from 'clsx'
-import { parseAnsiLines, type AnsiLine } from './ansi.ts'
+import { parseAnsiOutput, type AnsiLine } from './ansi.ts'
 import { headTailCap } from './head-tail-cap.ts'
 import { useCopyFeedback } from './use-copy-feedback.ts'
 import { Pill } from './Pill.tsx'
@@ -188,21 +188,18 @@ export function TerminalBlock({
     [labels],
   )
   const text = output ?? ''
-  // A command's output ends with a newline; that terminator is not an extra
-  // blank line to draw or to count against the height cap. The check runs on the
-  // PARSED lines rather than on the raw text, because a reset after the final
-  // newline (`line\n\x1b[0m`) leaves the string not ending in one while still
-  // producing a last line with nothing visible in it. A genuinely blank final
-  // line — the double newline — survives, since it has a real empty line before
-  // the terminator. The copy control still copies `text` untouched.
-  const lines = useMemo(() => {
-    const parsed = parseAnsiLines(text)
-    const last = parsed[parsed.length - 1]
-    const terminated = parsed.length > 1 && last !== undefined
-      && last.every(span => span.text === '')
-    return terminated ? parsed.slice(0, -1) : parsed
-  }, [text])
   const [expanded, setExpanded] = useState(false)
+  // Only the slices this card draws reach the ANSI pass: a height-capped
+  // terminal leaves the hidden middle unparsed until the reader expands it, so
+  // a 100k-line command costs the same as its visible rows. The copy control
+  // still copies `text` untouched.
+  const parsed = useMemo(
+    () => parseAnsiOutput(text, (total) => {
+      const cap = headTailCap(total, maxLines, expanded)
+      return cap.capped ? { head: cap.headLines, tail: cap.tailLines } : { head: total, tail: 0 }
+    }),
+    [expanded, maxLines, text],
+  )
   // The raw output, never the rendered tree: the prompt line and the status pill
   // are chrome the user did not run.
   const { copied, onCopy } = useCopyFeedback(text)
@@ -218,13 +215,13 @@ export function TerminalBlock({
     const body = command.endsWith('\n') ? command.slice(0, -1) : command
     return body.split('\n')
   }, [command])
-  // Read from the parsed lines the card actually renders, not from the raw text:
-  // output that is only escapes or control bytes (a lone reset, an OSC title, an
-  // erase) survives `text.trim()` yet parses to nothing visible. Judging it on
-  // the raw text would draw an output box of blank rows plus a copy control
-  // for invisible bytes, and hide the placeholder that belongs there.
-  const empty = lines.every(line => line.every(span => span.text.trim() === ''))
-  const { hidden, capped, headLines, tailLines } = headTailCap(lines.length, maxLines, expanded)
+  // Read from what the output draws, not from the raw text: output that is only
+  // escapes or control bytes (a lone reset, an OSC title, an erase) survives
+  // `text.trim()` yet shows nothing. Judging it on the raw text would draw an
+  // output box of blank rows plus a copy control for invisible bytes, and hide
+  // the placeholder that belongs there. The answer covers the whole output, not
+  // the drawn slices, so a cap over a blank head still reports content.
+  const { hidden, capped } = headTailCap(parsed.total, maxLines, expanded)
 
   return (
     <div className={clsx(css.block, className)} data-terminal="" data-running={running ? '' : undefined}>
@@ -252,17 +249,17 @@ export function TerminalBlock({
           ))}
         </div>
         {status !== undefined && <Pill className={css.status}>{status}</Pill>}
-        {!running && !empty && (
+        {!running && parsed.hasVisible && (
           <button type="button" className={css.copyButton} onClick={onCopy}>
             {copied ? copy.copied : copy.copy}
           </button>
         )}
       </div>
-      {!running && (empty
+      {!running && (!parsed.hasVisible
         ? <div className={css.empty}>{copy.noOutput}</div>
         : (
           <div className={css.output}>
-            {(capped ? lines.slice(0, headLines) : lines).map((line, index) => (
+            {parsed.head.map((line, index) => (
               <div key={index} className={css.line}>{renderLine(line)}</div>
             ))}
             {hidden > 0 && (
@@ -276,7 +273,7 @@ export function TerminalBlock({
                 {expanded ? copy.collapse : copy.expand(hidden)}
               </button>
             )}
-            {capped && lines.slice(lines.length - tailLines).map((line, index) => (
+            {capped && parsed.tail.map((line, index) => (
               <div key={index} className={css.line}>{renderLine(line)}</div>
             ))}
           </div>

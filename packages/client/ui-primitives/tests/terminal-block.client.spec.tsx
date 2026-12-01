@@ -320,6 +320,33 @@ describe('TerminalBlock height cap', () => {
     expect(outputLines(view.container)).toHaveLength(DEFAULT_TERMINAL_MAX_LINES)
     expect(view.getByRole('button', { name: 'Show remaining 1 lines' })).toBeTruthy()
   })
+
+  it('reports content hidden behind blank drawn slices', () => {
+    // The drawn slices are blank; the only text sits in the hidden middle. The
+    // card reports content for the whole output, so it draws the output box and
+    // its controls instead of claiming the command printed nothing.
+    const blank = Array.from({ length: 8 }, () => '').join('\n')
+    const view = render(<TerminalBlock command="ls" output={`${blank}\nMIDDLE\n${blank}`} maxLines={4} />)
+    expect(view.queryByText('No output')).toBeNull()
+    expect(view.getByRole('button', { name: 'Copy' })).toBeTruthy()
+    expect(view.getByRole('button', { name: /Show remaining/ })).toBeTruthy()
+  })
+
+  it('does not carry a color run from the hidden middle into the tail slice', () => {
+    // Only the drawn slices reach the ANSI pass, so an SGR run opened above the
+    // hidden middle does not tint the tail. Expanding parses the whole output
+    // from its first line and restores the carry.
+    const output = [`${ESC}[31mfirst`, ...Array.from({ length: 8 }, (_v, i) => `body ${String(i + 1)}`), 'last'].join('\n')
+    const view = render(<TerminalBlock command="ls" output={output} maxLines={4} />)
+    const rows = [...view.container.querySelectorAll('[class^="_line_"]')]
+    expect(rows.map(row => row.textContent)).toEqual(['first', 'body 1', 'body 8', 'last'])
+    expect(rows[0]?.querySelectorAll('span[style]')).toHaveLength(1)
+    expect(rows.slice(-2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(0)
+
+    fireEvent.click(view.getByRole('button', { name: 'Show remaining 6 lines' }))
+    const expanded = [...view.container.querySelectorAll('[class^="_line_"]')]
+    expect(expanded.slice(-2).flatMap(row => [...row.querySelectorAll('span[style]')])).toHaveLength(2)
+  })
 })
 
 describe('TerminalBlock copy', () => {

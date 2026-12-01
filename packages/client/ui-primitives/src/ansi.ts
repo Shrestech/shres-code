@@ -426,22 +426,113 @@ function resolveStyle(chunk: AnsiChunk): CSSProperties | undefined {
 }
 
 /**
- * Parse command output into styled spans grouped by line.
- * @param text - raw output text, which may contain ANSI escape sequences.
- * @returns one entry per output line (always at least one, possibly empty).
+ * Parse sanitized display lines into styled spans grouped by line, in one anser
+ * pass over the joined text so a run left open at a line end colors the lines
+ * after it.
+ * @param lines - sanitized display lines, in order.
+ * @returns one entry per line (always at least one, possibly empty).
  */
-export function parseAnsiLines(text: string): AnsiLine[] {
+function parseLines(lines: readonly string[]): AnsiLine[] {
   let current: AnsiSpan[] = []
-  const lines: AnsiSpan[][] = [current]
-  for (const chunk of Anser.ansiToJson(sanitize(text), { json: true, remove_empty: true })) {
+  const parsed: AnsiSpan[][] = [current]
+  for (const chunk of Anser.ansiToJson(lines.join('\n'), { json: true, remove_empty: true })) {
     const style = resolveStyle(chunk)
     for (const [index, part] of chunk.content.split('\n').entries()) {
       if (index > 0) {
         current = []
-        lines.push(current)
+        parsed.push(current)
       }
       if (part !== '') current.push({ text: part, style })
     }
   }
-  return lines
+  return parsed
+}
+
+/** Head and tail line counts to parse; the caller derives them from the display line count. */
+export interface AnsiWindow {
+  /** Lines parsed from the start of the output. */
+  head: number
+  /** Lines parsed from the end of the output. */
+  tail: number
+}
+
+/** The parsed form of one command output as a capped surface draws it. */
+export interface AnsiOutput {
+  /** Display lines after the trailing terminator is dropped. */
+  total: number
+  /** Whether any character in the output is visible; whitespace and escape sequences are not. */
+  hasVisible: boolean
+  /** Parsed head slice, in output order. */
+  head: AnsiLine[]
+  /** Parsed tail slice, in output order; empty unless the window asked for one. */
+  tail: AnsiLine[]
+}
+
+/**
+ * Any escape sequence this model recognizes, or else one non-whitespace
+ * character (captured). Matching both together lets {@link drawsNothing} stop at
+ * the first character that draws something instead of walking a whole log of
+ * escape sequences.
+ */
+const DRAWABLE_SCAN = new RegExp(
+  `${OSC_SEQUENCE.source}|${NON_CSI_ESCAPE.source}|\\u001b\\[[\\u0030-\\u003f]*[\\u0020-\\u002f]*[\\u0040-\\u007e]|(\\S)`,
+  'g',
+)
+
+/**
+ * Whether raw output draws nothing: only escape sequences and whitespace.
+ * @param text - raw output text, one display line or the whole output.
+ * @returns true when no character in it is visible.
+ */
+function drawsNothing(text: string): boolean {
+  for (const match of text.matchAll(DRAWABLE_SCAN)) {
+    if (match[1] !== undefined) return false
+  }
+  return true
+}
+
+/**
+ * Sanitize one window of raw display lines into the lines anser reads.
+ * @param lines - raw display lines, in output order.
+ * @returns the sanitized lines, cursor movements replayed from the window's start.
+ */
+function sanitizeLines(lines: readonly string[]): string[] {
+  return sanitize(lines.join('\n')).split('\n')
+}
+
+/**
+ * Parse command output into the slices a capped surface draws. The text is
+ * split into lines before any escape handling, so only the named window reaches
+ * the sanitizer and anser: a height-capped block leaves the hidden middle
+ * unparsed, and a surface that shows every line parses all of them.
+ *
+ * Two consequences follow from that bound. A line break inside an escape
+ * sequence is not folded away, since the split has already happened. And SGR
+ * state does not cross a skipped window, so a color run left open above the
+ * hidden middle does not tint the tail slice; expanding the surface parses the
+ * whole output and restores it.
+ * @param text - raw output text, which may contain ANSI escape sequences.
+ * @param window - names the head and tail line counts once the display line
+ *   count (terminator already dropped) is known.
+ * @returns the display line count, whether anything is visible, and the parsed slices.
+ */
+export function parseAnsiOutput(text: string, window: (total: number) => AnsiWindow): AnsiOutput {
+  const all = text.split('\n')
+  // A command's output ends with a newline; that terminator is not an extra
+  // blank line to draw or to count against a height cap. The check runs on what
+  // the last line DRAWS rather than on the raw characters, because a reset after
+  // the final newline (`line\n\u001b[0m`) leaves the string not ending in one
+  // while still producing a last line with nothing visible in it. A genuinely
+  // blank final line — the double newline — survives, since it has a real empty
+  // line before the terminator.
+  const last = all[all.length - 1]
+  const terminated = all.length > 1 && last !== undefined && drawsNothing(last)
+  const lines = terminated ? all.slice(0, -1) : all
+  const { head, tail } = window(lines.length)
+  return {
+    total: lines.length,
+    hasVisible: !drawsNothing(text),
+    head: parseLines(sanitizeLines(lines.slice(0, head))),
+    tail: tail === 0 ? [] : parseLines(sanitizeLines(lines.slice(lines.length - tail))),
+  }
 }
