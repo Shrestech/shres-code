@@ -298,5 +298,16 @@ describe('client bundle caching', () => {
     expect(head.status).toBe(200)
     expect(head.headers.get('cache-control')).toBe('no-cache')
     expect(await head.text()).toBe('')
+
+    // A carrier that asks without a validator always gets the bytes: a 304 is
+    // only ever the answer to a request that already holds this body.
+    const unvalidated = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js`))
+    expect(unvalidated.status).toBe(200)
+    expect(await unvalidated.text()).toBe(body)
+    const stale = await service.fetchBundle(new Request(`https://desktop.invalid/plugins/${packageName}/client.js`, {
+      headers: { 'if-none-match': '"000000000000"' },
+    }))
+    expect(stale.status).toBe(200)
+    expect(await stale.text()).toBe(body)
   })
 })

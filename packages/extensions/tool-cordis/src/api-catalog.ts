@@ -514,7 +514,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'async fetchBundle(request: Request): Promise<Response>',
         description: 'Answer one `/plugins/<id>/client.js[.map]` request without a web server: a carrier that owns dispatch (the desktop host\'s pipes) forwards the request here instead of a mounted route.',
         parameters: [{ name: 'request', description: 'the forwarded bundle request.' }],
-        returns: '405 for non-GET/HEAD, 404 for unknown ids, empty 304 when the request\'s validator already holds the body, else the bundle bytes with their cache validators.',
+        returns: '405 for non-GET/HEAD, 404 for unknown ids, an empty 304 when the request\'s validator already holds the body, else the bundle bytes with their cache validators.',
       },
     ],
   },
