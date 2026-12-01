@@ -11,7 +11,7 @@
 import { Context } from '@shres-code/cordis'
 import { stubSettingsScope } from '@shres-code/shres-code-client-test-runtime'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import {
   ConversationEventRegistry, ConversationViewRegistry, createSnapshotStore,
   EMPTY_CONVERSATION_VIEWS, SlotRegistry,
@@ -243,8 +243,12 @@ describe('run_code sub-calls through the real chat machinery', () => {
     const toggle = view.container.querySelector('[data-variant="code"] [data-expandable]')
     expect(toggle).not.toBeNull()
     fireEvent.click(toggle!)
-    // Shiki splits the program into token spans inside one <pre class="shiki">:
-    // assert the whole text and the highlighted tree rather than one node.
+    // Shiki splits the program into token spans inside one <pre class="shiki">,
+    // applied in a scheduled pass after the commit: assert the whole text and
+    // the highlighted tree rather than one node.
+    await waitFor(() => {
+      if (view.container.querySelector('[data-highlight-pending]') !== null) throw new Error('still highlighting')
+    }, { timeout: 15_000 })
     const pre = view.container.querySelector('pre.shiki')
     expect(pre).not.toBeNull()
     expect(pre!.textContent).toContain('const listing = await tools.bash')

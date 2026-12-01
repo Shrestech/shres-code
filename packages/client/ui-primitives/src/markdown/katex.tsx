@@ -13,11 +13,73 @@
  * hast-util-to-jsx-runtime pipeline. The visual arm is the `.katex-html`
  * span tree; the MathML arm serves assistive technology, which reads it by
  * tag name regardless of namespace.
+ *
+ * The engine and its stylesheet are imported on demand rather than at boot:
+ * KaTeX is the largest single client dependency, and only a session whose
+ * transcript contains math ever pays for it. A math node renders its TeX
+ * source until the import lands, then {@link MathNode} re-renders through
+ * {@link renderTexToReact} — the same plain-then-upgrade shape the lazy
+ * grammar set uses in `highlight.ts`.
  */
 
-import { createElement } from 'react'
+import { createElement, useMemo, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import katex from 'katex'
+
+/** The dynamically imported KaTeX namespace. */
+type KatexImport = typeof import('katex')
+/** KaTeX's default export — the module's own `renderToString` surface. */
+type KatexEngine = KatexImport['default']
+
+/** The engine once loaded, so every later math node typesets synchronously. */
+let engine: KatexEngine | undefined
+/** Whether the dynamic import has been started, so it is requested exactly once. */
+let requested = false
+/** Subscribers re-rendered after the engine registers (React callers). */
+const listeners = new Set<() => void>()
+/** Bumped when the engine lands; the `useSyncExternalStore` snapshot. */
+let loadCount = 0
+
+/**
+ * Subscribe to the KaTeX engine finishing its lazy import, so a math node that
+ * rendered its source while the engine loaded can typeset itself. Uses the
+ * `useSyncExternalStore` subscribe signature; pair it with
+ * {@link katexLoadCount} as the snapshot.
+ * @param listener - invoked (no args) once the engine is available.
+ * @returns a disposer that removes the listener.
+ */
+export function subscribeKatexLoaded(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+/**
+ * The engine load counter — a value that changes when the engine lands, so a
+ * `useSyncExternalStore` snapshot re-renders the subscriber.
+ * @returns the current load count.
+ */
+export function katexLoadCount(): number {
+  return loadCount
+}
+
+/**
+ * Ensure the KaTeX engine and its stylesheet are loaded. The stylesheet rides
+ * the same dynamic import so it stays out of the boot stylesheet bundle: KaTeX
+ * markup without its sheets would draw misplaced glyphs.
+ * @returns the engine, or undefined while the import is still in flight.
+ */
+function ensureEngine(): KatexEngine | undefined {
+  if (engine !== undefined) return engine
+  if (!requested) {
+    requested = true
+    void Promise.all([import('katex'), import('katex/dist/katex.min.css')])
+      .then(([module]) => {
+        engine = module.default
+        loadCount += 1
+        for (const listener of listeners) listener()
+      })
+  }
+  return undefined
+}
 
 /**
  * Convert one inline `style` attribute string into React's style object.
@@ -56,14 +118,19 @@ function domToReact(node: ChildNode, key: number): ReactNode {
 }
 
 /**
- * Render TeX source to React elements through KaTeX.
+ * Render TeX source to React elements through the loaded KaTeX engine.
  * @param value - The TeX source (math node value; fenced `math` blocks append
  * their trailing newline to match the replaced pipeline's text extraction).
  * @param displayMode - Display (block) versus inline rendering.
- * @returns KaTeX's element tree, or the error span when the source does not
- * parse (colored with KaTeX's stock `errorColor`, matching rehype-katex).
+ * @returns KaTeX's element tree, the TeX source while the engine import is
+ * still in flight, or the error span when the source does not parse (colored
+ * with KaTeX's stock `errorColor`, matching rehype-katex).
  */
-export function renderTexToReact(value: string, displayMode: boolean): ReactNode {
+function renderTexToReact(value: string, displayMode: boolean): ReactNode {
+  const katex = ensureEngine()
+  // The TeX source reads as ordinary text — what a streaming render shows for
+  // math — so a pending node looks like unfinished prose, not a broken formula.
+  if (katex === undefined) return <span data-katex-pending="">{value}</span>
   let html: string
   try {
     html = katex.renderToString(value, { displayMode, throwOnError: true })
@@ -87,4 +154,24 @@ export function renderTexToReact(value: string, displayMode: boolean): ReactNode
   }
   const parsed = new DOMParser().parseFromString(html, 'text/html')
   return [...parsed.body.childNodes].map(domToReact)
+}
+
+/**
+ * Typeset one TeX node. Renders the TeX source until the lazily imported
+ * engine lands and the source again whenever `value` changes, so a settled
+ * message with math upgrades in place instead of remounting.
+ * @param props - `value` is the TeX source, `displayMode` selects display
+ * (block) versus inline rendering.
+ * @returns the typeset node, or the TeX source while the engine loads.
+ */
+export function MathNode({ value, displayMode }: {
+  value: string
+  displayMode: boolean
+}) {
+  // Re-render when the engine finishes loading, so math that drew its source
+  // while the import was in flight typesets itself. The snapshot value is
+  // opaque; only its change across renders drives the memo.
+  const loaded = useSyncExternalStore(subscribeKatexLoaded, katexLoadCount, katexLoadCount)
+  const content = useMemo(() => renderTexToReact(value, displayMode), [value, displayMode, loaded])
+  return <>{content}</>
 }

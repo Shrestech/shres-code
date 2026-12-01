@@ -4,13 +4,16 @@
 // mount of the same prefix shows, while reusing the frozen blocks' DOM nodes
 // instead of remounting them.
 import { cleanup, render } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { Root, RootContent } from 'mdast'
 import { MarkdownText } from '@shres-code/shres-code-client-ui-primitives'
 import { IncrementalMarkdownParser } from '../src/markdown/incremental.ts'
 import { parseGfm } from '../src/markdown/parse.ts'
+import { awaitKatexEngine } from './katex-ready.tsx'
 
 afterEach(cleanup)
+// The settle-after-streaming case renders math, which needs the on-demand engine.
+beforeAll(awaitKatexEngine)
 
 /**
  * A many-block document exercising every freeze-sensitive construct. The

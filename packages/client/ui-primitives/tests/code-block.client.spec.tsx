@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { CodeBlock } from '../src/markdown/CodeBlock.tsx'
 import { highlightToHtml } from '../src/markdown/highlight.ts'
+import { awaitHighlighted } from './highlight-ready.ts'
 
 afterEach(cleanup)
 
@@ -52,16 +53,64 @@ describe('highlightToHtml', () => {
 })
 
 describe('CodeBlock', () => {
-  it('renders the highlighted tree for TypeScript', () => {
+  it('renders the highlighted tree for TypeScript', async () => {
     const view = render(<CodeBlock code={'const a = 1\n'} lang="ts" />)
+    await awaitHighlighted(view.container)
     const pre = view.container.querySelector('pre.shiki')
     expect(pre).not.toBeNull()
     expect(pre!.textContent).toBe('const a = 1')
     expect(pre!.querySelectorAll('span[style]').length).toBeGreaterThan(1)
   })
 
-  it('renders the plain arm for an unknown language with the text verbatim', () => {
+  it('renders plain first and marks the block while its highlight is queued', async () => {
+    const view = render(<CodeBlock code={'const a = 1\n'} lang="ts" />)
+    // The settling commit stays plain: the highlight lands in an idle slice.
+    expect(view.container.querySelector('pre.shiki')).toBeNull()
+    expect(view.container.querySelector('pre code')?.textContent).toBe('const a = 1')
+    expect(view.container.querySelector('[data-highlight-pending]')).not.toBeNull()
+    await awaitHighlighted(view.container)
+    expect(view.container.querySelector('pre.shiki')).not.toBeNull()
+    expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
+  })
+
+  it('leaves source above maxHighlightChars plain and never queues it', async () => {
+    const long = Array.from({ length: 40 }, (_, index) => 'const value' + String(index) + ' = ' + String(index)).join('\n')
+    const view = render(<CodeBlock code={long} lang="ts" maxHighlightChars={100} />)
+    expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
+    expect(view.container.querySelector('pre.shiki')).toBeNull()
+    expect(view.container.querySelector('pre code')?.textContent).toBe(long)
+  })
+
+  it('upgrades in a requestIdleCallback slice when the runtime provides one, and cancels on unmount', () => {
+    const callbacks: (() => void)[] = []
+    const cancelled: number[] = []
+    const request = vi.fn((callback: () => void) => {
+      callbacks.push(callback)
+      return callbacks.length
+    })
+    Object.defineProperty(globalThis, 'requestIdleCallback', { configurable: true, value: request })
+    Object.defineProperty(globalThis, 'cancelIdleCallback', {
+      configurable: true,
+      value: (handle: number) => { cancelled.push(handle) },
+    })
+    try {
+      const view = render(<CodeBlock code={'const a = 1\n'} lang="ts" />)
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(view.container.querySelector('pre.shiki')).toBeNull()
+      // An unmounting block drops its queued slice instead of highlighting off-screen.
+      view.unmount()
+      expect(cancelled).toEqual([1])
+    } finally {
+      Reflect.deleteProperty(globalThis, 'requestIdleCallback')
+      Reflect.deleteProperty(globalThis, 'cancelIdleCallback')
+    }
+  })
+
+  it('renders the plain arm for an unknown language with the text verbatim', async () => {
     const view = render(<CodeBlock code={'IDENTIFICATION DIVISION.'} lang="cobol" />)
+    // No grammar means no highlight in any later pass: the queued marker clears
+    // and the block keeps its plain arm.
+    await awaitHighlighted(view.container)
     expect(view.container.querySelector('pre.shiki')).toBeNull()
     expect(view.getByText('IDENTIFICATION DIVISION.')).toBeTruthy()
   })
