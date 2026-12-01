@@ -25,6 +25,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { nodeScriptInvocation } from '@shres-code/shres-code-native-command'
 import {
   LAUNCHER_BIN,
   LAUNCHER_FAILURE_EXIT,
@@ -105,11 +106,16 @@ function defaultProbeSeatbelt(seatbeltExec: string, timeoutMs: number): boolean 
 function defaultProbeWindowsAcl(runnerInvocation: string[], timeoutMs: number): boolean {
   const program = runnerInvocation[0]
   if (program === undefined) return false
-  const probe = spawnSync(program, [
+  // The runner is a Node script launched with this process's runtime; under the
+  // packaged Electron application the probe needs Node mode, which the
+  // launching host no longer carries in its own environment.
+  const invocation = nodeScriptInvocation({ command: program })
+  const probe = spawnSync(invocation.command, [
     ...runnerInvocation.slice(1),
     '--workspace', tmpdir(), '--temp', tmpdir(), '--mode', 'read-only',
     '--', 'cmd', '/c', 'exit', '0',
   ], {
+    env: invocation.env,
     timeout: timeoutMs,
     stdio: 'ignore',
   })
@@ -563,9 +569,13 @@ export class LocalSandboxProvider extends SandboxProvider {
     const override = this.internals.windowsAclRunnerArgs
     if (override !== undefined) return override
     const builtEntry = this.internals.windowsAclRunnerEntry ?? fileURLToPath(import.meta.resolve('@shres-code/shres-code-sandbox-windows-acl/runner'))
-    if (existsSync(builtEntry)) return [process.execPath, builtEntry]
+    // The runner is a Node script run with this process's runtime. The confined
+    // child's environment comes from the subprocess provider, which applies
+    // Node mode for exactly this executable; the probe above needs it directly.
+    const { command } = nodeScriptInvocation()
+    if (existsSync(builtEntry)) return [command, builtEntry]
     const sourceEntry = fileURLToPath(import.meta.resolve('@shres-code/shres-code-sandbox-windows-acl/src/runner.ts'))
-    return [process.execPath, '--import', 'tsx/esm', sourceEntry]
+    return [command, '--import', 'tsx/esm', sourceEntry]
   }
 }
 

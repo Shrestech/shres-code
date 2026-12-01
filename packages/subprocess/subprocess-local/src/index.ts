@@ -14,6 +14,7 @@ import { delimiter, extname, isAbsolute, resolve } from 'node:path'
 import { Context } from '@shres-code/cordis'
 import * as nodePty from 'node-pty'
 import type { IPtyForkOptions } from 'node-pty'
+import { nodeScriptInvocation } from '@shres-code/shres-code-native-command'
 import { SubprocessRuntime } from '@shres-code/shres-code-subprocess'
 import type {
   SubprocessHandle,
@@ -169,7 +170,7 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
       rows: spec.rows,
       cols: spec.cols,
       cwd: spec.cwd,
-      env: childEnv(spec.env),
+      env: nodeScriptInvocation({ command: file, environment: childEnv(spec.env) }).env,
     }
     const inspector = this.terminalInspector ?? createProcessInspector()
     const terminal = nodePty.spawn(file, [...spec.argv.slice(1)], options)

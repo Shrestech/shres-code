@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { runNativeCommand } from '@shres-code/shres-code-native-command'
+import { nodeScriptInvocation, runNativeCommand } from '@shres-code/shres-code-native-command'
 
 const node = process.execPath
 
@@ -39,5 +39,44 @@ describe('runNativeCommand', () => {
     const failure = await pending.then(() => { throw new Error('unexpected resolve') }, (error: unknown) => error)
     expect(failure).toBeInstanceOf(Error)
     expect((failure as { code?: unknown }).code).toBe('ABORT_ERR')
+  })
+})
+
+/** Fake the Electron runtime version for the duration of one case. */
+function withElectron<T>(version: string | undefined, run: () => T): T {
+  if (version === undefined) {
+    delete (process.versions as { electron?: string }).electron
+    return run()
+  }
+  Object.defineProperty(process.versions, 'electron', { value: version, configurable: true })
+  try {
+    return run()
+  } finally {
+    delete (process.versions as { electron?: string }).electron
+  }
+}
+
+describe('nodeScriptInvocation', () => {
+  it('launches this process\'s own runtime unchanged when that runtime is Node', () => {
+    const environment = { PATH: '/usr/bin' }
+    expect(nodeScriptInvocation({ environment })).toEqual({ command: process.execPath, env: environment })
+  })
+
+  it('launches another executable unchanged even under Electron', () => {
+    withElectron('44.4.0', () => {
+      expect(nodeScriptInvocation({ command: '/bin/sh', environment: { PATH: '/usr/bin' } }))
+        .toEqual({ command: '/bin/sh', env: { PATH: '/usr/bin' } })
+    })
+  })
+
+  it('adds Node mode when this process is Electron and the child is its own binary', () => {
+    const environment = withElectron('44.4.0', () => nodeScriptInvocation({ environment: { PATH: '/usr/bin' } }))
+    expect(environment).toEqual({ command: process.execPath, env: { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1' } })
+  })
+
+  it('defaults to this process\'s own runtime and environment', () => {
+    const invocation = nodeScriptInvocation()
+    expect(invocation.command).toBe(process.execPath)
+    expect(invocation.env).toBe(process.env)
   })
 })
