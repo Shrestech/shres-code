@@ -539,6 +539,14 @@ describe('healProfilesModuleFallback launch record', () => {
       JSON.stringify({ anchor: '/a', manifests: [], dependencies: [{ base: 'b', name: 'n', target: 5 }], links: [] }),
       JSON.stringify({ anchor: '/a', manifests: [], dependencies: [], links: {} }),
       JSON.stringify({ anchor: '/a', manifests: [], dependencies: [], links: [{ name: 5, target: 't' }] }),
+      // Array entries that are not records: a primitive and null reach the
+      // first and second operand of the guard's type test.
+      JSON.stringify({ anchor: '/a', manifests: [5], dependencies: [], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [null], dependencies: [], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [5], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [null], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [], links: [5] }),
+      JSON.stringify({ anchor: '/a', manifests: [], dependencies: [], links: [null] }),
     ]
     for (const content of malformed) {
       writeFileSync(stamp, content)
