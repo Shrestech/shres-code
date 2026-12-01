@@ -61,7 +61,7 @@ After a successful match, the Assembler combines the raw Event, optional wire pr
 
 A Context's `matches` always remain in ascending Event `seq` order, not network arrival or pagination ingestion order. If a tail page supplies a result before an older page supplies its call, the final Match order still places the call before the result.
 
-Location can change when prepend fills a boundary or append closes one. The Assembler replaces the affected Matches' read-only Locations and replays the Context; business code does not retain an old Location copy as authority.
+Location can change when prepend fills a boundary or append closes one. Locations are resolved per Turn/Step cell, so the affected Matches are those whose own Step or whose Turn's lifecycle moved ([Step-scoped Location cells](2026-11-25-conversation-step-boundary-refresh.md)). The Assembler replaces their read-only Locations and replays the Context; business code does not retain an old Location copy as authority.
 
 #### `ConversationNodeContext`
 
@@ -231,7 +231,7 @@ Reader gap repair is the largest algorithmic difference between prepend and ordi
 5. A new ID creates a Context; a normal tail update for an existing ID invokes `update()` once.
 6. A start or any evidence inserted before the tail uses complete `replayContext()` and retains the same forward-order semantics.
 7. After a Context revision changes, only recorded Reader dependents replay.
-8. Location close updates affected Matches within its owning Turn and replays those Contexts, allowing unfinished Assistant, Tool, or Retry values to acquire interrupted or cancelled presentation.
+8. Location close updates affected Matches within its owning Step, and within every Step of a Turn whose own lifecycle moved, then replays those Contexts, allowing unfinished Assistant, Tool, or Retry values to acquire interrupted or cancelled presentation.
 9. The Assembler takes the highest publication urgency among all matching Definitions: `immediate` outranks `animation-frame`, which outranks `none`.
 10. Session routes immediate work to the microtask notifier and animation-frame work to the RAF notifier.
 11. The flush updates Step/Turn Location data for dirty Contexts, then invokes `buildViewNode()` and passes this transaction's upserts and latest timeline to each View Builder.
@@ -395,7 +395,7 @@ Host business packages declaration-merge their durable Event members into `@shre
 
 Initial tail, older prepend, and live append share one set of Context invariants. Missing starts, Reader window gaps, unknown Locations, and high-frequency deltas are explicit engine states and require no direction-specific business cache.
 
-Append does not scan historical Contexts; prepend replays only Contexts whose Matches, Locations, or Reader answers actually changed. A structural Chat change may still recompute visible order and indexes, but does not rerun unrelated business folds or replace unchanged Node identity.
+Append does not scan historical Contexts; prepend replays only Contexts whose Matches, Locations, or Reader answers actually changed. A boundary republishes only the Turn/Step Cells it changes, so starting a Step leaves earlier Steps' Matches, State, and Nodes untouched. A structural Chat change may still recompute visible order and indexes, but does not rerun unrelated business folds or replace unchanged Node identity.
 
 Separating State updates from publication cadence folds every Assistant delta while materializing at most once per animation frame. Step or Turn close and final Events can immediately publish the latest State.
 

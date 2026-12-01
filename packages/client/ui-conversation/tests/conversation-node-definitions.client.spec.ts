@@ -970,6 +970,31 @@ describe('built-in conversation node Definitions', () => {
     expect(turnMaxTokensDefinition.buildViewNode?.(context(undefined))).toBeNull()
   })
 
+
+  it('retains the settled Assistant payload across Location-driven rebuilds', () => {
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: assistantMessage('assistant-settled', 'settled body'),
+      }, { surfaceOp: 'append' }),
+    ])
+    const settled = node(snapshot(value), 'assistant-step')?.data as AssistantChatData
+    const blocks = settled.blocks
+    const finalNode = settled.finalNode
+    expect(finalNode?.kind).toBe('assistant')
+
+    value.append(at(4, 'step/end', { turn: 1, step: 1 }))
+    value.flush()
+
+    const rebuilt = node(snapshot(value), 'assistant-step')?.data as AssistantChatData
+    expect(rebuilt.blocks).toBe(blocks)
+    expect(rebuilt.finalNode).toBe(finalNode)
+    expect(rebuilt.status).toBe('settled')
+  })
+
   it('preserves nested Tools and manual compaction evidence when their start events are outside the window', () => {
     const value = assembler([
       at(12, 'tool/code-dispatch-start', {

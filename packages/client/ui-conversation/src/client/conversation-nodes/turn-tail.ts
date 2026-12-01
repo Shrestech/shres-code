@@ -110,9 +110,15 @@ function hasText(data: AssistantChatData): data is FinalAssistantChatData {
     && data.blocks.some(block => block.kind === 'text' && block.text.trim() !== '')
 }
 
+/** State is authoritative once the Context has started, so no Match scan runs on live rebuilds. */
+function turnEnd(context: ConversationNodeContext<TurnTailState>): ConversationMatch | undefined {
+  return context.state === undefined
+    ? context.matches.find(match => match.event.type === 'turn/end')
+    : context.state.end
+}
+
 function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChatData | null {
-  const end = context.state?.end
-    ?? context.matches.find(match => match.event.type === 'turn/end')
+  const end = turnEnd(context)
   if (end?.event.type !== 'turn/end') return null
   const turn = turnLocation(context)
   if (turn === undefined) return null
@@ -152,6 +158,7 @@ function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChat
 export const turnTailDefinition: ConversationNodeDefinition<TurnTailState> = {
   kind: 'turn-tail',
   target: 'chat',
+  locationUpdates: 'project',
   match: (event) => {
     if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
     if (event.type === 'turn/end') return { id: String(event.data.turn), role: 'update' }

@@ -88,14 +88,27 @@ export interface TurnLocation {
   readonly data: ConversationLocationDataStore<ConversationTurnDataMap>
 }
 
-/** Engine-owned placement of one matched event in the Session hierarchy. */
+/**
+ * Engine-owned placement of one matched event in the Session hierarchy.
+ *
+ * Every event of one Turn or Step shares a Turn cell or a Step cell. A Turn cell
+ * tracks its complete TurnLocation, so its reader observes Step membership. A
+ * Step cell tracks its own StepLocation and the owning Turn's lifecycle (start,
+ * end, status) but not that Turn's Step list, which belongs to the Turn cell, so
+ * a new sibling Step republishes neither the current nor earlier Steps.
+ */
 export type ConversationLocation =
   | { readonly kind: 'session' }
   | { readonly kind: 'turn'; readonly turn: TurnLocation }
   | { readonly kind: 'step'; readonly turn: TurnLocation; readonly step: StepLocation }
   | { readonly kind: 'unresolved' }
 
-/** One event accepted by a Definition, with its current resolved Location. */
+/**
+ * One event accepted by a Definition with the Location of its Turn/Step cell.
+ *
+ * Match identity is retained while the cell is unchanged; a Definition therefore
+ * reads the same Match objects across unrelated Step and Turn boundaries.
+ */
 export interface ConversationMatch extends ConversationEventInput {
   readonly role: 'start' | 'update'
   readonly location: ConversationLocation
