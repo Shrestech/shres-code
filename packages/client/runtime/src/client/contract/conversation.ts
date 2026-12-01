@@ -221,6 +221,19 @@ export interface ConversationNodeDefinition<State = unknown> {
     match: ConversationMatch,
   ): State
   /**
+   * Decide whether one accepted Match completes this Context's accumulated
+   * evidence. When it returns true the engine keeps the folded State as a replay
+   * checkpoint and releases every Match between the start and this Match, so a
+   * settled business stops retaining per-Match evidence for the rest of the
+   * Session. Replay resumes from that checkpoint instead of folding the released
+   * Matches again, which is why the Definition must declare
+   * `locationUpdates: 'project'` and must not query a predecessor in its start:
+   * checkpointed State may depend on neither Location facts nor earlier Contexts.
+   * @param match - Match just folded into State.
+   * @returns whether earlier Matches are redundant; omission retains all evidence.
+   */
+  settles?(match: ConversationMatch): boolean
+  /**
    * Select publication cadence for one accepted Match.
    * @param match - accepted Match.
    * @returns requested cadence; omission defaults to immediate.

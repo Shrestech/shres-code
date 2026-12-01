@@ -197,6 +197,8 @@ export function apply(ctx: ClientContext): void {
 
 If `start` and `update` neither retain nor derive State from changing Location metadata, declare `locationUpdates: 'project'`. Live Step/Turn metadata changes then rebuild Location data and view Nodes with the accumulated State. Omit this option when reducers use those metadata: the default replays State when Locations change. History prepends and predecessor changes still replay either kind of Definition.
 
+A projected Definition that ends at one whole-value Event can also declare `settles(match)`. The engine then keeps the folded State as a replay checkpoint and releases the Context's earlier Matches, so a long stream does not retain one Match per delta for the rest of the Session; the start must not query a predecessor. Declare it only where that Event already carries the complete value, such as a final Assistant message, because replay after settlement reads the checkpoint instead of the released Matches.
+
 `target` and `buildViewNode(context)` declare one target-owned rendering contribution and must appear together. Preserve `context.key` as the React-facing identity, choose `anchorSeq` from durable ordering evidence, and return only renderer-ready data. Once a target Node has been published, keep returning the same key; use `visibility: 'hidden'` when it must temporarily leave the visible flow rather than withdrawing it with `null`.
 
 Chat virtualizes its row window, so keyed renderers can unmount while their Nodes remain loaded. Keep viewing state that must survive scrolling in a session-scoped `defineStore` mounted by the renderer registration, keyed by the stable Node or call id. Component-local state lasts only until the row leaves the mounted window.

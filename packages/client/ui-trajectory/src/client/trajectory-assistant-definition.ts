@@ -325,6 +325,7 @@ const trajectoryAssistantDefinition: ConversationNodeDefinition<AssistantState> 
       },
     }
   },
+  settles: match => match.event.type === 'step/end',
   publication: (match) => {
     if (match.event.type === 'step/start') return 'none'
     if (match.event.type !== 'assistant/chunk') return 'immediate'

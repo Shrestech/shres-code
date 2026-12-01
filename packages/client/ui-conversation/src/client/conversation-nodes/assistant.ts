@@ -283,6 +283,7 @@ export const assistantDefinition: ConversationNodeDefinition<AssistantState> = {
     }
     return context.state
   },
+  settles: match => match.event.type === 'assistant/message',
   publication: (match) => {
     if (match.event.type === 'step/start') return 'none'
     if (match.event.type !== 'assistant/chunk') return 'immediate'
