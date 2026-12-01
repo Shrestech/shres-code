@@ -28,7 +28,8 @@
 
 import { createRequire } from 'node:module'
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { EntryOptions } from '@shres-code/cordis-plugin-loader'
@@ -38,6 +39,13 @@ import { loadOverlayPatches } from './patch-files.ts'
 
 /** Directory under the Harness home holding every profile. */
 export const PROFILES_DIR = 'profiles'
+
+/**
+ * File inside the flat module fallback recording the last complete walk: the
+ * installation version, every manifest it read with the file identity it read
+ * it at, and every link it installed.
+ */
+const FALLBACK_STAMP_FILENAME = '.shres-module-fallback.json'
 
 /** The user patch layer inside a profile directory (hot-reloaded on long-lived surfaces). */
 export const PROFILE_PATCH_FILENAME = 'cordis.patch.yml'
@@ -81,6 +89,8 @@ export interface ShresManifestSection {
 /** The slice of package.json both profiles and bundles use. */
 export interface ProfileManifest {
   name?: string
+  /** Package version; the app manifests carry one, and the module fallback keys its record to it. */
+  version?: string
   dependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
   shres?: ShresManifestSection
@@ -254,30 +264,142 @@ function ensureSymlink(link: string, target: string): void {
   }
 }
 
+/** One manifest the fallback walk read, with the file identity it read it at. */
+interface FallbackManifest {
+  /** Absolute path of the package.json. */
+  readonly path: string
+  /** Modification time in milliseconds at read time. */
+  readonly mtimeMs: number
+  /** Size in bytes at read time. */
+  readonly size: number
+}
+
+/** One link the fallback walk installed, with the real directory it points at. */
+interface FallbackLink {
+  /** Package name, which is also the link's path relative to the fallback directory. */
+  readonly name: string
+  /** Absolute real package directory the link must resolve to. */
+  readonly target: string
+}
+
+/** The last complete fallback walk: rerunning it is a no-op while this still describes the installation. */
+interface FallbackStamp {
+  /** The installation anchor the walk started from; a moved installation must re-link. */
+  readonly anchor: string
+  /** Version of the anchored manifest, which survives manifests whose mtimes an archive restored. */
+  readonly version?: string
+  readonly manifests: readonly FallbackManifest[]
+  readonly links: readonly FallbackLink[]
+}
+
+/** Read a file's identity, or undefined when it no longer exists. */
+function fileIdentity(path: string): FallbackManifest | undefined {
+  try {
+    const stat = statSync(path)
+    return { path, mtimeMs: stat.mtimeMs, size: stat.size }
+  } catch {
+    // The manifest vanished between launches: the recorded walk no longer
+    // describes the installation and the caller re-walks.
+    return undefined
+  }
+}
+
+/** Read a link's target, or undefined when it is missing or not a symlink. */
+function linkTarget(link: string): string | undefined {
+  try {
+    return lstatSync(link).isSymbolicLink() ? readlinkSync(link) : undefined
+  } catch {
+    // A missing link is the caller's trigger to re-link, not a failure.
+    return undefined
+  }
+}
+
+function isFallbackLink(value: unknown): value is FallbackLink {
+  if (typeof value !== 'object' || value === null) return false
+  const link = value as Record<string, unknown>
+  return typeof link.name === 'string' && typeof link.target === 'string'
+}
+
+function isFallbackManifest(value: unknown): value is FallbackManifest {
+  if (typeof value !== 'object' || value === null) return false
+  const manifest = value as Record<string, unknown>
+  return typeof manifest.path === 'string' && typeof manifest.mtimeMs === 'number' && typeof manifest.size === 'number'
+}
+
 /**
- * Maintain the flat module fallback `$SHRES_HOME/profiles/node_modules`: one
- * symlink per package in the shres app's resolvable dependency CLOSURE (BFS
- * over `dependencies` from the app manifest), each resolved from its own
- * real location. Node's parent-directory walk from any profile finds this
- * directory after the profile's own `node_modules`, so every in-box plugin
- * resolves without pnpm ever managing it — the exact "bundles come from the
- * installation" contract. The closure (not just direct dependencies) is
- * required for out-of-tree plugins: their peer dependencies name Service
- * Definition packages (`shres-compaction`, `shres-invariants`, ...) that the app
- * reaches only through its Service Provider packages. Symlinked packages
- * resolve their own dependencies from their real directories (Node's default
- * symlink-following), so each package needs only its one flat link.
- * Idempotent: correct links are kept and moved installations are
- * re-pointed; a stale link to a vanished package stays until its name is
- * reused (dangling links are invisible to resolution).
- * @param installAnchor - absolute path of the shres app's package.json.
- * @param home - the Harness home; defaults to {@link resolveShresHome}.
+ * Read the recorded walk from the fallback directory.
+ * @param path - absolute path of the stamp file.
+ * @returns the stamp, or undefined when it is absent, unreadable, or not a stamp.
  */
-export function healProfilesModuleFallback(installAnchor: string, home: string = resolveShresHome()): void {
-  const profilesDir = join(home, PROFILES_DIR)
-  const modulesDir = join(profilesDir, 'node_modules')
-  mkdirSync(modulesDir, { recursive: true })
-  const appManifest = JSON.parse(readFileSync(installAnchor, 'utf8')) as ProfileManifest
+function readFallbackStamp(path: string): FallbackStamp | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    // Absent (first launch, or a fallback directory removed since) or torn by
+    // an interrupted write; either way the next walk rewrites it.
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const record = parsed as Record<string, unknown>
+  const { anchor, version, manifests, links } = record
+  if (typeof anchor !== 'string' || (version !== undefined && typeof version !== 'string')) return undefined
+  if (!Array.isArray(manifests) || !manifests.every(isFallbackManifest)) return undefined
+  if (!Array.isArray(links) || !links.every(isFallbackLink)) return undefined
+  return { anchor, ...version === undefined ? {} : { version }, manifests, links }
+}
+
+/**
+ * Write the record of a completed walk. A rename makes the replacement atomic,
+ * so an interrupted write leaves the previous record (or none) rather than a
+ * half-written one the next launch would trust.
+ * @param path - absolute path of the stamp file.
+ * @param stamp - the completed walk's identity.
+ */
+function writeFallbackStamp(path: string, stamp: FallbackStamp): void {
+  const temporary = `${path}.${String(process.pid)}.tmp`
+  writeFileSync(temporary, JSON.stringify(stamp))
+  renameSync(temporary, path)
+}
+
+/**
+ * Whether the recorded walk still describes the installation: same anchor and
+ * version, every manifest at the identity it was read at, and every link
+ * pointing where it was installed. Any difference costs one full walk.
+ */
+function stampDescribes(
+  stamp: FallbackStamp,
+  modulesDir: string,
+  installAnchor: string,
+  appManifest: ProfileManifest,
+): boolean {
+  if (stamp.anchor !== installAnchor || stamp.version !== appManifest.version) return false
+  for (const recorded of stamp.manifests) {
+    const current = fileIdentity(recorded.path)
+    if (current === undefined || current.mtimeMs !== recorded.mtimeMs || current.size !== recorded.size) return false
+  }
+  return stamp.links.every(link => linkTarget(join(modulesDir, link.name)) === link.target)
+}
+
+/**
+ * Walk the installation's resolvable dependency closure from the app manifest,
+ * recording every manifest it reads and every link it installs.
+ * @param modulesDir - the flat fallback directory the links belong to.
+ * @param installAnchor - absolute path of the shres app's package.json.
+ * @param appManifest - the parsed anchor manifest.
+ * @returns the completed walk's identity.
+ */
+function walkDependencyClosure(
+  modulesDir: string,
+  installAnchor: string,
+  appManifest: ProfileManifest,
+): FallbackStamp {
+  const manifests: FallbackManifest[] = []
+  const record = (path: string): void => {
+    const stat = statSync(path)
+    manifests.push({ path, mtimeMs: stat.mtimeMs, size: stat.size })
+  }
+  record(installAnchor)
   const links = new Map<string, string>()
   /* v8 ignore next -- a real app manifest always declares its name */
   if (appManifest.name !== undefined) links.set(appManifest.name, dirname(installAnchor))
@@ -297,6 +419,7 @@ export function healProfilesModuleFallback(installAnchor: string, home: string =
       if (dir === undefined) continue
       links.set(dep, dir)
       const manifestPath = join(dir, 'package.json')
+      record(manifestPath)
       queue.push({ anchor: manifestPath, manifest: JSON.parse(readFileSync(manifestPath, 'utf8')) as ProfileManifest })
     }
   }
@@ -304,6 +427,55 @@ export function healProfilesModuleFallback(installAnchor: string, home: string =
     const link = join(modulesDir, packageName)
     mkdirSync(dirname(link), { recursive: true })
     ensureSymlink(link, target)
+  }
+  return {
+    anchor: installAnchor,
+    ...appManifest.version === undefined ? {} : { version: appManifest.version },
+    manifests,
+    links: [...links].map(([name, target]) => ({ name, target })),
+  }
+}
+
+/**
+ * Maintain the flat module fallback `$SHRES_HOME/profiles/node_modules`: one
+ * symlink per package in the shres app's resolvable dependency CLOSURE (BFS
+ * over `dependencies` from the app manifest), each resolved from its own
+ * real location. Node's parent-directory walk from any profile finds this
+ * directory after the profile's own `node_modules`, so every in-box plugin
+ * resolves without pnpm ever managing it — the exact "bundles come from the
+ * installation" contract. The closure (not just direct dependencies) is
+ * required for out-of-tree plugins: their peer dependencies name Service
+ * Definition packages (`shres-compaction`, `shres-invariants`, ...) that the app
+ * reaches only through its Service Provider packages. Symlinked packages
+ * resolve their own dependencies from their real directories (Node's default
+ * symlink-following), so each package needs only its one flat link.
+ * Idempotent: correct links are kept and moved installations are
+ * re-pointed; a stale link to a vanished package stays until its name is
+ * reused (dangling links are invisible to resolution).
+ *
+ * Launches repeat this walk, so a completed walk is recorded beside the links
+ * and reused while it still describes the installation (same anchor and
+ * version, every manifest at the identity it was read at, every link pointing
+ * where it was installed). Any difference — an install, an upgrade, a moved or
+ * partially removed installation — falls back to the full walk.
+ * @param installAnchor - absolute path of the shres app's package.json.
+ * @param home - the Harness home; defaults to {@link resolveShresHome}.
+ */
+export function healProfilesModuleFallback(installAnchor: string, home: string = resolveShresHome()): void {
+  const modulesDir = join(home, PROFILES_DIR, 'node_modules')
+  mkdirSync(modulesDir, { recursive: true })
+  const appManifest = JSON.parse(readFileSync(installAnchor, 'utf8')) as ProfileManifest
+  const stampPath = join(modulesDir, FALLBACK_STAMP_FILENAME)
+  const stamp = readFallbackStamp(stampPath)
+  if (stamp !== undefined && stampDescribes(stamp, modulesDir, installAnchor, appManifest)) return
+  const completed = walkDependencyClosure(modulesDir, installAnchor, appManifest)
+  try {
+    writeFallbackStamp(stampPath, completed)
+  } catch {
+    // The record is an optimization: a profile store this process may link in
+    // but not write (a read-only home shared between installations, or a path
+    // something else occupies) keeps working and re-walks on the next launch.
+    return
   }
 }
 

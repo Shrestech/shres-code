@@ -4,7 +4,10 @@
  * empty-root composition, and the installation module-fallback healing.
  */
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync,
+  utimesSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -333,5 +336,138 @@ describe('healProfilesModuleFallback', () => {
     healProfilesModuleFallback(anchor, home) // second healer sees the correct link
     const fallback = join(home, 'profiles', 'node_modules')
     expect(lstatSync(join(fallback, 'shres-app')).isSymbolicLink()).toBe(true)
+  })
+})
+
+describe('healProfilesModuleFallback launch record', () => {
+  const STAMP = '.shres-module-fallback.json'
+  /** Fixed mtime marking a record a later call must not rewrite. */
+  const RECORDED_AT = new Date('2001-01-01T00:00:00Z')
+
+  /** Heal once and mark the record so a rewrite becomes observable. */
+  function healOnce(anchor: string, home: string): string {
+    healProfilesModuleFallback(anchor, home)
+    const stamp = join(home, 'profiles', 'node_modules', STAMP)
+    utimesSync(stamp, RECORDED_AT, RECORDED_AT)
+    return stamp
+  }
+
+  function rewritten(stamp: string): boolean {
+    return lstatSync(stamp).mtimeMs !== RECORDED_AT.getTime()
+  }
+
+  it('reuses the recorded walk while the installation is unchanged', () => {
+    const anchor = stageInstallation({ 'bundle-a': { patch: '[]\n' } })
+    const home = tmp()
+    const stamp = healOnce(anchor, home)
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(false)
+    expect(lstatSync(join(home, 'profiles', 'node_modules', 'bundle-a')).isSymbolicLink()).toBe(true)
+  })
+
+  it('re-walks when a dependency manifest changed or vanished', () => {
+    const anchor = stageInstallation({ 'bundle-a': { patch: '[]\n' } })
+    const home = tmp()
+    const modules = join(anchor, '..', 'node_modules')
+    const stamp = healOnce(anchor, home)
+    mkdirSync(join(modules, 'new-dep'), { recursive: true })
+    writeFileSync(join(modules, 'new-dep', 'package.json'), JSON.stringify({ name: 'new-dep', version: '0.0.0' }))
+    writeFileSync(join(modules, 'bundle-a', 'package.json'), JSON.stringify({
+      name: 'bundle-a', version: '0.0.0', dependencies: { 'new-dep': '0.0.0' }, shres: { bundle: { patch: './cordis.patch.yml' } },
+    }))
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(true)
+    expect(readlinkSync(join(home, 'profiles', 'node_modules', 'new-dep'))).toContain('new-dep')
+
+    // A dependency manifest that disappears after the record was taken also
+    // invalidates it; the walk still completes and keeps the stale link.
+    rmSync(join(modules, 'new-dep', 'package.json'))
+    utimesSync(stamp, RECORDED_AT, RECORDED_AT)
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(true)
+  })
+
+  it('re-walks when the installed version changed but the manifest did not move', () => {
+    // An archive can restore a manifest's mtime, so the record also carries
+    // the version: a same-size version bump under an unchanged mtime is a
+    // different installation.
+    const anchor = stageInstallation({})
+    const home = tmp()
+    const FIXED = new Date('2002-02-02T00:00:00Z')
+    writeFileSync(anchor, JSON.stringify({ name: 'shres-app', version: '1.0.0', dependencies: {} }))
+    utimesSync(anchor, FIXED, FIXED)
+    const recorded = statSync(anchor)
+    const stamp = healOnce(anchor, home)
+    writeFileSync(anchor, JSON.stringify({ name: 'shres-app', version: '1.0.1', dependencies: {} }))
+    utimesSync(anchor, FIXED, FIXED)
+    expect(statSync(anchor).size).toBe(recorded.size)
+    expect(statSync(anchor).mtimeMs).toBe(recorded.mtimeMs)
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(true)
+  })
+
+  it('re-walks a moved installation', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    healOnce(anchor, home)
+    // Same manifest bytes and identity, different anchor path.
+    const moved = join(tmp(), 'package.json')
+    writeFileSync(moved, readFileSync(anchor))
+    utimesSync(moved, statSync(anchor).atime, statSync(anchor).mtime)
+    const stamp = join(home, 'profiles', 'node_modules', STAMP)
+    utimesSync(stamp, RECORDED_AT, RECORDED_AT)
+    healProfilesModuleFallback(moved, home)
+    expect(rewritten(stamp)).toBe(true)
+  })
+
+  it('re-points a link that no longer matches the record', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    healOnce(anchor, home)
+    const link = join(home, 'profiles', 'node_modules', 'shres-app')
+    unlinkSync(link)
+    symlinkSync(tmp(), link, 'junction')
+    healProfilesModuleFallback(anchor, home)
+    expect(readlinkSync(link)).toContain('app')
+  })
+
+  it('keeps the healed links when the record cannot be written', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    const fallback = join(home, 'profiles', 'node_modules')
+    // A directory where the record belongs makes both its read and its atomic
+    // replacement fail; the walk itself already succeeded.
+    mkdirSync(join(fallback, STAMP), { recursive: true })
+    healProfilesModuleFallback(anchor, home)
+    expect(lstatSync(join(fallback, 'shres-app')).isSymbolicLink()).toBe(true)
+  })
+
+  it('ignores a missing, unreadable, or malformed record and rewrites it', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    const stamp = healOnce(anchor, home)
+    const malformed = [
+      'not json',
+      'null',
+      '5',
+      JSON.stringify({ anchor: 5, manifests: [], links: [] }),
+      JSON.stringify({ anchor: '/a', version: 5, manifests: [], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: {}, links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [{ path: 'p', mtimeMs: 'x', size: 1 }], links: [] }),
+      JSON.stringify({ anchor: '/a', manifests: [], links: {} }),
+      JSON.stringify({ anchor: '/a', manifests: [], links: [{ name: 5, target: 't' }] }),
+    ]
+    for (const content of malformed) {
+      writeFileSync(stamp, content)
+      utimesSync(stamp, RECORDED_AT, RECORDED_AT)
+      healProfilesModuleFallback(anchor, home)
+      expect(rewritten(stamp), content).toBe(true)
+    }
+    // A record without a version is still a record: only its anchor,
+    // manifests, and links decide.
+    writeFileSync(stamp, JSON.stringify({ anchor, manifests: [], links: [] }))
+    utimesSync(stamp, RECORDED_AT, RECORDED_AT)
+    healProfilesModuleFallback(anchor, home)
+    expect(rewritten(stamp)).toBe(false)
   })
 })
