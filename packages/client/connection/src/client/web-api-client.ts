@@ -11,23 +11,11 @@ type SocketItem<F> = { kind: 'frame'; envelope: RpcRequest<F> } | { kind: 'end' 
 type Parser<F> = { parse(value: unknown): F }
 
 /**
- * Milliseconds of parsing a visible document performs before yielding so the
- * renderer can paint. Matches the desktop host's quiet-downlink coalesce interval.
+ * Elapsed milliseconds before a fetch-stream reader returns to the event loop.
+ * Counts time the consumer spends while the generator is suspended at `yield`.
+ * A scheduling heuristic, not a deployment setting.
  */
-const DEFAULT_STREAM_SLICE_BUDGET_MS = 8
-
-/**
- * Parse budget for a fetch-stream downlink. Resolved once at construction.
- * This client plugin has no cordis Config; `timeoutMs` is the same kind of
- * constructor argument.
- */
-export interface FetchStreamScheduling {
-  /**
-   * Milliseconds of parsing a visible document performs before it yields.
-   * Omit it for 8ms. A hidden document does not yield.
-   */
-  sliceBudgetMs?: number
-}
+const STREAM_SLICE_BUDGET_MS = 8
 
 interface PaintScheduler {
   yield?: () => Promise<void>
@@ -37,34 +25,16 @@ interface PaintScheduler {
   ) => Promise<void>
 }
 
-/**
- * Accept an explicit budget or the default. A non-positive or non-finite
- * budget is a broken caller, so construction fails instead of pacing forever.
- * @param requested - constructor budget, when the caller passed one.
- * @returns the budget used for every fetch-stream downlink on this client.
- */
-function resolveSliceBudgetMs(requested: number | undefined): number {
-  if (requested === undefined) return DEFAULT_STREAM_SLICE_BUDGET_MS
-  if (Number.isFinite(requested) && requested > 0) return requested
-  throw new Error('WebApiClient: sliceBudgetMs must be a positive finite number')
-}
-
-/** True when the page is in the background. Node and non-DOM tests are visible. */
+/** True when the page is in the background. Node and non-DOM callers are visible. */
 function documentIsHidden(): boolean {
   return typeof document !== 'undefined' && document.hidden
 }
 
 /**
- * Return to the event loop without a timer. `scheduler.yield` and
- * `postTask` are not subject to Chromium's background timer floor;
- * `MessageChannel` is the same kind of macrotask where those APIs are absent.
+ * Return to the event loop on a MessageChannel macrotask. Chromium does not
+ * apply the background timer floor to this task.
  */
-function yieldForPaint(): Promise<void> {
-  const scheduler = (globalThis as { scheduler?: PaintScheduler }).scheduler
-  if (scheduler !== undefined && typeof scheduler.yield === 'function') return scheduler.yield()
-  if (scheduler !== undefined && typeof scheduler.postTask === 'function') {
-    return scheduler.postTask(() => {}, { priority: 'user-visible' })
-  }
+function yieldMacrotask(): Promise<void> {
   return new Promise((resolve) => {
     const channel = new MessageChannel()
     channel.port1.onmessage = () => {
@@ -77,26 +47,35 @@ function yieldForPaint(): Promise<void> {
 }
 
 /**
+ * Paint yield for a visible document: `scheduler.yield`, then `postTask` at
+ * `user-visible`, then a MessageChannel macrotask.
+ */
+function yieldForPaint(): Promise<void> {
+  const scheduler = (globalThis as { scheduler?: PaintScheduler }).scheduler
+  if (scheduler !== undefined && typeof scheduler.yield === 'function') return scheduler.yield()
+  if (scheduler !== undefined && typeof scheduler.postTask === 'function') {
+    return scheduler.postTask(() => {}, { priority: 'user-visible' })
+  }
+  return yieldMacrotask()
+}
+
+/**
  * Browser platform subclass: unary/respond use fetch; mux/host use downlink-only
  * WebSockets. A shell transport routes every fetch through its carrier and, when
  * present at all, replaces the WebSocket downlinks with newline-delimited
- * streaming response bodies on the same paths. A visible document yields after
- * its parse budget so the renderer can paint; a hidden document does not yield.
+ * streaming response bodies on the same paths. The reader returns to the event
+ * loop after `STREAM_SLICE_BUDGET_MS` of elapsed time. A visible document
+ * yields for paint. A hidden document yields through a MessageChannel macrotask
+ * so a queued backlog cannot hold the renderer task queue.
  */
 export class WebApiClient extends AbstractApiClient {
   private readonly fetchCarrier: TransportFetch
   private readonly streamCarrier: TransportFetch | undefined
-  private readonly sliceBudgetMs: number
 
-  constructor(
-    hooks: ClientTransportHooks = {},
-    timeoutMs?: number,
-    scheduling: FetchStreamScheduling = {},
-  ) {
+  constructor(hooks: ClientTransportHooks = {}, timeoutMs?: number) {
     super(timeoutMs)
     this.fetchCarrier = hooks.fetch ?? ((input, init) => globalThis.fetch(input, init))
     this.streamCarrier = hooks.fetch
-    this.sliceBudgetMs = resolveSliceBudgetMs(scheduling.sliceBudgetMs)
   }
 
   protected doFetch(input: URL, init?: RequestInit): Promise<Response> {
@@ -126,8 +105,9 @@ export class WebApiClient extends AbstractApiClient {
   /**
    * Read one downlink as a newline-delimited streaming response body: each line
    * is a `ServerRequest` envelope carrying one frame. Body end is stream loss,
-   * exactly like a WebSocket close. Malformed lines are dropped. A visible
-   * document yields after its parse budget; a hidden document keeps parsing.
+   * exactly like a WebSocket close. Malformed lines are dropped. The slice
+   * clock spans queued chunks and resets only after a yield. A visible document
+   * yields for paint; a hidden document yields through a MessageChannel macrotask.
    */
   private async *readFetchStream<F extends MuxFrame | HostFrame>(
     carrier: TransportFetch,
@@ -151,12 +131,12 @@ export class WebApiClient extends AbstractApiClient {
     const abort = (): void => { void reader.cancel().catch(() => {}) }
     signal.addEventListener('abort', abort, { once: true })
     try {
+      let sliceStart = performance.now()
       while (true) {
         const { done, value } = await reader.read()
         if (done) return
         buffer += decoder.decode(value, { stream: true })
         let start = 0
-        let sliceStart = performance.now()
         let newline = buffer.indexOf('\n', start)
         while (newline >= 0) {
           const line = buffer.slice(start, newline)
@@ -170,12 +150,12 @@ export class WebApiClient extends AbstractApiClient {
             frame = frameSchema.parse(full.payload)
           } catch (error) {
             console.error(`[client-connection] dropping malformed stream frame on ${path}:`, error)
-            sliceStart = await this.yieldVisibleSlice(sliceStart)
+            sliceStart = await this.yieldSlice(sliceStart)
             continue
           }
           this.onEnvelope(full)
           yield { rpcId: full.rpcId, payload: frame }
-          sliceStart = await this.yieldVisibleSlice(sliceStart)
+          sliceStart = await this.yieldSlice(sliceStart)
         }
         buffer = start === 0 ? buffer : buffer.slice(start)
       }
@@ -186,15 +166,17 @@ export class WebApiClient extends AbstractApiClient {
   }
 
   /**
-   * Yield after the visible-document parse budget so the renderer can paint.
-   * A hidden document keeps parsing; there is no paint to make room for.
+   * Return to the event loop once the slice budget has elapsed. The budget
+   * includes time spent suspended at `yield`. A hidden document uses a
+   * MessageChannel macrotask; a visible document uses a paint yield. The
+   * clock resets only after a yield.
    * @param sliceStart - `performance.now()` when this slice began.
-   * @returns the start of the next slice, or `sliceStart` when no yield ran.
+   * @returns the start of the next slice, or `sliceStart` when the budget remains.
    */
-  private async yieldVisibleSlice(sliceStart: number): Promise<number> {
-    if (documentIsHidden()) return sliceStart
-    if (performance.now() - sliceStart < this.sliceBudgetMs) return sliceStart
-    await yieldForPaint()
+  private async yieldSlice(sliceStart: number): Promise<number> {
+    if (performance.now() - sliceStart < STREAM_SLICE_BUDGET_MS) return sliceStart
+    if (documentIsHidden()) await yieldMacrotask()
+    else await yieldForPaint()
     return performance.now()
   }
 

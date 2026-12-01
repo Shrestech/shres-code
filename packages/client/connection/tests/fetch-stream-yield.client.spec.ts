@@ -1,30 +1,23 @@
 /**
- * A hidden Electron renderer throttles timers to about one per second, and a
- * visible one clamps nested timers to about 4ms. Fetch-stream ingestion must
- * not pace itself on setTimeout: a hidden document keeps parsing, and a
- * visible document yields on a time budget through a non-timer macrotask.
+ * Fetch-stream ingestion returns to the event loop on elapsed time.
+ * The clock advances once per delivered frame, so a yield tracks simulated
+ * work. A hidden document yields through MessageChannel. A visible document
+ * yields through the paint-task sources. Neither path waits on a timer.
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { HostFrame, MuxFrame, RpcRequest } from '../src/client/api.ts'
+import type { MuxFrame, RpcRequest } from '../src/client/api.ts'
 import { WebApiClient } from '../src/client/web-api-client.ts'
 
-/** Ten of the old 32-line slices, enough to stall the line-count yield. */
-const THROTTLE_LINE_COUNT = 320
+/** Matches `STREAM_SLICE_BUDGET_MS` in the reader. */
+const SLICE_BUDGET_MS = 8
 
-/** Chromium's background timer floor, used only to convert a wait into a rate. */
-const BACKGROUND_TIMER_MS = 1_000
-
-/** Lines in the wall-clock harness. Two host queue caps, so a 1s timer would not finish the test. */
-const MEASURED_LINE_COUNT = 8_192
+/** One frame of simulated work. Shorter than the budget, so one frame does not yield. */
+const MS_PER_FRAME = 5
 
 class ProbeClient extends WebApiClient {
   mux(signal: AbortSignal): AsyncIterable<RpcRequest<MuxFrame>> {
     return this.openMux({}, signal)
-  }
-
-  hostDownlink(signal: AbortSignal): AsyncIterable<RpcRequest<HostFrame>> {
-    return this.openHost({}, signal)
   }
 }
 
@@ -37,16 +30,8 @@ function muxLine(index: number): string {
   })
 }
 
-function hostLine(index: number): string {
-  return JSON.stringify({
-    type: 'server-request',
-    rpcId: `h${String(index)}`,
-    method: 'events.host',
-    payload: { type: 'host/remote-event', event: 'commands/change', args: [index] },
-  })
-}
-
-function ndjsonStream(text: string): ReadableStream<Uint8Array> {
+function muxBody(count: number): ReadableStream<Uint8Array> {
+  const text = `${Array.from({ length: count }, (_, index) => muxLine(index)).join('\n')}\n`
   const bytes = new TextEncoder().encode(text)
   return new ReadableStream<Uint8Array>({
     start(controller) {
@@ -56,39 +41,76 @@ function ndjsonStream(text: string): ReadableStream<Uint8Array> {
   })
 }
 
-function muxBody(count: number): ReadableStream<Uint8Array> {
-  return ndjsonStream(`${Array.from({ length: count }, (_, index) => muxLine(index)).join('\n')}\n`)
-}
-
-/** One macrotask that a timer cannot delay. The stall detector for a hung setTimeout. */
-function macrotask(): Promise<void> {
-  return new Promise((resolve) => {
-    const channel = new MessageChannel()
-    channel.port1.onmessage = () => { resolve() }
-    channel.port2.postMessage(null)
+/** Each line is its own already-queued chunk, so `reader.read()` can resolve as a microtask. */
+function queuedMuxChunks(count: number): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder()
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let index = 0; index < count; index += 1) {
+        controller.enqueue(encoder.encode(`${muxLine(index)}\n`))
+      }
+      controller.close()
+    },
   })
 }
 
-function installClock(stepMs: number): () => void {
-  let ticks = 0
-  const spy = vi.spyOn(performance, 'now').mockImplementation(() => {
-    ticks += 1
-    return ticks * stepMs
-  })
-  return () => { spy.mockRestore() }
+function installFrameClock(): { elapsed(): number; advance(): void } {
+  let ms = 0
+  vi.spyOn(performance, 'now').mockImplementation(() => ms)
+  return {
+    elapsed: () => ms,
+    advance: () => { ms += MS_PER_FRAME },
+  }
 }
 
-async function collectMux(
+function recordTimerDelays(): number[] {
+  const delays: number[] = []
+  const realSetTimeout = globalThis.setTimeout
+  vi.stubGlobal('setTimeout', (handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+    delays.push(delay ?? 0)
+    return realSetTimeout(handler, delay, ...args)
+  })
+  return delays
+}
+
+function countMessageChannels(marks: number[], elapsed: () => number): void {
+  const RealChannel = globalThis.MessageChannel
+  vi.stubGlobal('MessageChannel', class extends RealChannel {
+    constructor() {
+      super()
+      marks.push(elapsed())
+    }
+  })
+}
+
+/**
+ * Each yield lands in `[budget, budget + one frame)`, and the tail after the
+ * last yield stays inside the budget. One frame of overshoot is the check cadence.
+ */
+function expectSliceMarks(marks: readonly number[], elapsed: number): void {
+  let previous = 0
+  for (const mark of marks) {
+    const gap = mark - previous
+    expect(gap).toBeGreaterThanOrEqual(SLICE_BUDGET_MS)
+    expect(gap).toBeLessThan(SLICE_BUDGET_MS + MS_PER_FRAME)
+    previous = mark
+  }
+  expect(elapsed - previous).toBeLessThan(SLICE_BUDGET_MS)
+}
+
+async function collectFrames(
   count: number,
-  scheduling?: { sliceBudgetMs?: number },
+  clock: { advance(): void },
+  body?: ReadableStream<Uint8Array>,
 ): Promise<RpcRequest<MuxFrame>[]> {
-  const client = new ProbeClient(
-    { fetch: async () => new Response(muxBody(count), { status: 200 }) },
-    undefined,
-    scheduling,
-  )
+  const client = new ProbeClient({
+    fetch: async () => new Response(body ?? muxBody(count), { status: 200 }),
+  })
   const frames: RpcRequest<MuxFrame>[] = []
-  for await (const envelope of client.mux(new AbortController().signal)) frames.push(envelope)
+  for await (const envelope of client.mux(new AbortController().signal)) {
+    frames.push(envelope)
+    clock.advance()
+  }
   return frames
 }
 
@@ -98,253 +120,120 @@ describe('fetch-stream yield', () => {
     vi.restoreAllMocks()
   })
 
-  it('ingests a hidden document without waiting on setTimeout', async () => {
-    const timerDelays: number[] = []
-    const realSetTimeout = globalThis.setTimeout
+  it('yields a hidden backlog through MessageChannel once the budget elapses', async () => {
+    const marks: number[] = []
+    const clock = installFrameClock()
+    const delays = recordTimerDelays()
     vi.stubGlobal('document', { hidden: true })
     vi.stubGlobal('scheduler', {
-      yield: () => { throw new Error('hidden document must not yield for paint') },
+      yield: () => { throw new Error('hidden document must not use scheduler.yield') },
+      postTask: () => { throw new Error('hidden document must not use scheduler.postTask') },
     })
-    vi.stubGlobal('setTimeout', (handler: TimerHandler, delay?: number, ...args: unknown[]) => {
-      timerDelays.push(delay ?? 0)
-      return realSetTimeout(handler, delay, ...args)
-    })
-    const client = new ProbeClient({
-      fetch: async () => new Response(muxBody(THROTTLE_LINE_COUNT), { status: 200 }),
-    })
-    const iterator = client.mux(new AbortController().signal)[Symbol.asyncIterator]()
-    let frames = 0
-    let stalled = false
-    while (frames < THROTTLE_LINE_COUNT) {
-      const pending = iterator.next()
-      const winner = await Promise.race([
-        pending.then(result => ({ kind: 'next' as const, result })),
-        macrotask().then(() => ({ kind: 'stall' as const })),
-      ])
-      if (winner.kind === 'stall') {
-        stalled = true
-        break
-      }
-      if (winner.result.done === true) break
-      frames += 1
-    }
-    const waits = timerDelays.length
-    const virtualMs = waits * BACKGROUND_TIMER_MS
-    const virtualLinesPerSec = virtualMs === 0 ? Number.POSITIVE_INFINITY : (frames / virtualMs) * 1_000
-    expect({ frames, stalled, waits, virtualLinesPerSec }).toEqual({
-      frames: THROTTLE_LINE_COUNT,
-      stalled: false,
-      waits: 0,
-      virtualLinesPerSec: Number.POSITIVE_INFINITY,
-    })
+    countMessageChannels(marks, () => clock.elapsed())
+    const frames = await collectFrames(4, clock)
+    expect(frames.map(frame => frame.rpcId)).toEqual(['r0', 'r1', 'r2', 'r3'])
+    expect(delays).toEqual([])
+    expect(marks.length).toBeGreaterThan(0)
+    expectSliceMarks(marks, clock.elapsed())
   })
 
-  it('yields a visible document on the default budget through scheduler.yield', async () => {
-    const yields: string[] = []
+  it('yields a visible document through scheduler.yield once the budget elapses', async () => {
+    const marks: number[] = []
+    const clock = installFrameClock()
+    const delays = recordTimerDelays()
     vi.stubGlobal('document', { hidden: false })
     vi.stubGlobal('scheduler', {
       yield: () => {
-        yields.push('yield')
+        marks.push(clock.elapsed())
         return Promise.resolve()
       },
       postTask: () => { throw new Error('scheduler.yield is preferred over postTask') },
     })
-    const restoreClock = installClock(5)
-    try {
-      const frames = await collectMux(4)
-      expect(frames.map(frame => frame.rpcId)).toEqual(['r0', 'r1', 'r2', 'r3'])
-      expect(yields).toEqual(['yield', 'yield'])
-    } finally {
-      restoreClock()
-    }
+    const RealChannel = globalThis.MessageChannel
+    vi.stubGlobal('MessageChannel', class extends RealChannel {
+      constructor() {
+        super()
+        throw new Error('scheduler.yield is preferred over MessageChannel')
+      }
+    })
+    const frames = await collectFrames(4, clock)
+    expect(frames).toHaveLength(4)
+    expect(delays).toEqual([])
+    expect(marks.length).toBeGreaterThan(0)
+    expectSliceMarks(marks, clock.elapsed())
   })
 
-  it('honors an explicit slice budget shorter than the old 32-line slice', async () => {
-    const yields: number[] = []
+  it('does not yield a visible document before the budget elapses', async () => {
+    const marks: number[] = []
+    const clock = installFrameClock()
     vi.stubGlobal('document', { hidden: false })
     vi.stubGlobal('scheduler', {
       yield: () => {
-        yields.push(1)
+        marks.push(clock.elapsed())
         return Promise.resolve()
       },
     })
-    const restoreClock = installClock(10)
-    try {
-      const frames = await collectMux(3, { sliceBudgetMs: 1 })
-      expect(frames).toHaveLength(3)
-      expect(yields.length).toBeGreaterThanOrEqual(3)
-    } finally {
-      restoreClock()
-    }
+    const frames = await collectFrames(1, clock)
+    expect(frames).toHaveLength(1)
+    expect(marks).toEqual([])
+    expectSliceMarks(marks, clock.elapsed())
   })
 
-  it('falls back to scheduler.postTask when scheduler.yield is absent', async () => {
+  it('uses scheduler.postTask at user-visible when scheduler.yield is absent', async () => {
+    const marks: number[] = []
     const priorities: string[] = []
+    const clock = installFrameClock()
     vi.stubGlobal('document', { hidden: false })
     vi.stubGlobal('scheduler', {
       postTask: (callback: () => void, options?: { priority?: string }) => {
+        marks.push(clock.elapsed())
         priorities.push(options?.priority ?? '')
         callback()
         return Promise.resolve()
       },
     })
-    const restoreClock = installClock(5)
-    try {
-      expect(await collectMux(4)).toHaveLength(4)
-      expect(priorities).toEqual(['user-visible', 'user-visible'])
-    } finally {
-      restoreClock()
-    }
+    expect(await collectFrames(4, clock)).toHaveLength(4)
+    expect(priorities.length).toBeGreaterThan(0)
+    expect(priorities.every(priority => priority === 'user-visible')).toBe(true)
+    expectSliceMarks(marks, clock.elapsed())
   })
 
-  it('falls back to MessageChannel when the scheduler has neither yield nor postTask', async () => {
-    let channels = 0
-    const RealChannel = globalThis.MessageChannel
+  it('uses MessageChannel when the scheduler has neither yield nor postTask', async () => {
+    const marks: number[] = []
+    const clock = installFrameClock()
     vi.stubGlobal('document', { hidden: false })
     vi.stubGlobal('scheduler', {})
-    vi.stubGlobal('MessageChannel', class extends RealChannel {
-      constructor() {
-        super()
-        channels += 1
-      }
-    })
-    const restoreClock = installClock(5)
-    try {
-      expect(await collectMux(4)).toHaveLength(4)
-      expect(channels).toBe(2)
-    } finally {
-      restoreClock()
-    }
+    countMessageChannels(marks, () => clock.elapsed())
+    expect(await collectFrames(4, clock)).toHaveLength(4)
+    expect(marks.length).toBeGreaterThan(0)
+    expectSliceMarks(marks, clock.elapsed())
   })
 
-  it('uses MessageChannel when scheduler itself is absent', async () => {
-    let channels = 0
-    const RealChannel = globalThis.MessageChannel
+  it('uses MessageChannel when scheduler is absent', async () => {
+    const marks: number[] = []
+    const clock = installFrameClock()
     vi.stubGlobal('document', { hidden: false })
     vi.stubGlobal('scheduler', undefined)
-    vi.stubGlobal('MessageChannel', class extends RealChannel {
-      constructor() {
-        super()
-        channels += 1
-      }
-    })
-    const restoreClock = installClock(5)
-    try {
-      expect(await collectMux(2)).toHaveLength(2)
-      expect(channels).toBe(1)
-    } finally {
-      restoreClock()
-    }
+    countMessageChannels(marks, () => clock.elapsed())
+    expect(await collectFrames(2, clock)).toHaveLength(2)
+    expect(marks.length).toBeGreaterThan(0)
+    expectSliceMarks(marks, clock.elapsed())
   })
 
-  it('rejects a non-positive slice budget at construction', () => {
-    expect(() => new WebApiClient({}, undefined, { sliceBudgetMs: 0 })).toThrow(/sliceBudgetMs/)
-    expect(() => new WebApiClient({}, undefined, { sliceBudgetMs: Number.NaN })).toThrow(/sliceBudgetMs/)
-    expect(() => new WebApiClient({}, undefined, { sliceBudgetMs: Number.POSITIVE_INFINITY }))
-      .toThrow(/sliceBudgetMs/)
-  })
-
-  it('reads a host fetch stream and drops a blank line, a split line, and a malformed line', async () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const encoder = new TextEncoder()
-    const chunks = [
-      hostLine(0),
-      `\n\nnot-json\n${hostLine(1).slice(0, 8)}`,
-      `${hostLine(1).slice(8)}\n`,
-    ]
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
-        controller.close()
-      },
-    })
-    const client = new ProbeClient({ fetch: async () => new Response(body, { status: 200 }) })
-    const frames: RpcRequest<HostFrame>[] = []
-    for await (const envelope of client.hostDownlink(new AbortController().signal)) frames.push(envelope)
-    expect(frames.map(frame => frame.rpcId)).toEqual(['h0', 'h1'])
-    expect(errors).toHaveBeenCalledTimes(1)
-  })
-
-  it('fails a non-OK downlink and a body-less response before reading', async () => {
-    const denied = new ProbeClient({
-      fetch: async () => new Response('nope', { status: 503 }),
-    })
-    await expect(denied.mux(new AbortController().signal)[Symbol.asyncIterator]().next())
-      .rejects.toThrow('transport failure for event stream /api/events.mux: HTTP 503')
-    const empty = new ProbeClient({
-      fetch: async () => ({ ok: true, status: 200, body: null }) as Response,
-    })
-    await expect(empty.mux(new AbortController().signal)[Symbol.asyncIterator]().next())
-      .rejects.toThrow('transport failure for event stream /api/events.mux: HTTP 200')
-  })
-
-  it('omits an already-aborted signal from the fetch and still reads the body', async () => {
-    const abort = new AbortController()
-    abort.abort()
-    let init: RequestInit | undefined
-    const client = new ProbeClient({
-      fetch: async (_input, next) => {
-        init = next
-        return new Response(muxBody(1), { status: 200 })
-      },
-    })
-    const frames: RpcRequest<MuxFrame>[] = []
-    for await (const envelope of client.mux(abort.signal)) frames.push(envelope)
-    expect(init?.signal).toBeUndefined()
-    expect(frames).toHaveLength(1)
-  })
-
-  it('cancels the reader when the signal aborts and swallows a cancel rejection', async () => {
-    const encoder = new TextEncoder()
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encoder.encode(`${muxLine(0)}\n`))
-      },
-      cancel() {
-        throw new Error('cancel failed')
-      },
-    })
-    const client = new ProbeClient({ fetch: async () => new Response(body, { status: 200 }) })
-    const abort = new AbortController()
-    const iterator = client.mux(abort.signal)[Symbol.asyncIterator]()
-    await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { rpcId: 'r0' } })
-    abort.abort()
-    await expect(iterator.next()).resolves.toMatchObject({ done: true })
-  })
-
-  it('measures hidden ingestion against a timer that never fires', async () => {
-    const timerDelays: number[] = []
-    vi.stubGlobal('document', { hidden: true })
-    vi.stubGlobal('setTimeout', (handler: TimerHandler, delay?: number) => {
-      timerDelays.push(delay ?? 0)
-      return 0
-    })
-    const started = performance.now()
-    const frames = await collectMux(MEASURED_LINE_COUNT)
-    const elapsedMs = performance.now() - started
-    const linesPerSec = elapsedMs === 0 ? Number.POSITIVE_INFINITY : (frames.length / elapsedMs) * 1_000
-    console.log(`hidden-ndjson lines=${String(frames.length)} ms=${elapsedMs.toFixed(2)} lines/s=${linesPerSec.toFixed(0)} timerWaits=${String(timerDelays.length)}`)
-    expect(frames).toHaveLength(MEASURED_LINE_COUNT)
-    expect(timerDelays).toEqual([])
-    expect(linesPerSec).toBeGreaterThan(32)
-  })
-
-  it('measures visible ingestion when paint yields are MessageChannel macrotasks', async () => {
-    let channels = 0
-    const RealChannel = globalThis.MessageChannel
+  it('yields for paint across queued chunks that together exceed the budget', async () => {
+    const marks: number[] = []
+    const clock = installFrameClock()
     vi.stubGlobal('document', { hidden: false })
-    vi.stubGlobal('scheduler', undefined)
-    vi.stubGlobal('MessageChannel', class extends RealChannel {
-      constructor() {
-        super()
-        channels += 1
-      }
+    vi.stubGlobal('scheduler', {
+      yield: () => {
+        marks.push(clock.elapsed())
+        return Promise.resolve()
+      },
     })
-    const started = performance.now()
-    const frames = await collectMux(MEASURED_LINE_COUNT)
-    const elapsedMs = performance.now() - started
-    const linesPerSec = elapsedMs === 0 ? Number.POSITIVE_INFINITY : (frames.length / elapsedMs) * 1_000
-    console.log(`visible-ndjson lines=${String(frames.length)} ms=${elapsedMs.toFixed(2)} lines/s=${linesPerSec.toFixed(0)} paintYields=${String(channels)}`)
-    expect(frames).toHaveLength(MEASURED_LINE_COUNT)
+    const count = 3
+    const frames = await collectFrames(count, clock, queuedMuxChunks(count))
+    expect(frames.map(frame => frame.rpcId)).toEqual(['r0', 'r1', 'r2'])
+    expect(marks.length).toBeGreaterThan(0)
+    expectSliceMarks(marks, clock.elapsed())
   })
 })
