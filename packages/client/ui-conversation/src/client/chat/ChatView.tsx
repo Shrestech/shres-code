@@ -6,7 +6,10 @@
 // Scroll: when nested under `[data-conversation-scroll]` (active conversation
 // column), that host is the scrollport and this view is flow content; when
 // mounted alone (unit tests), `.scroll` owns overflow. Bottom-follow and
-// prepend anchoring always target the resolved scrollport.
+// prepend anchoring always target the resolved scrollport. While the reader is
+// pinned, the virtualizer's measurement pass and the column's ResizeObserver
+// both ask to re-pin; one frame's requests share a single scrollHeight read and
+// scrollTop write.
 //
 // Render economics: order changes only when rows enter, leave or move. Each
 // ChatNodeSeat subscribes to one Node key, so Assistant deltas and Tool
@@ -24,6 +27,12 @@ import css from './ChatView.module.css'
 
 const FOLLOW_THRESHOLD = 24
 const COLUMN_GAP = 16
+/**
+ * One animation frame. Two layout owners request a pinned-bottom follow in the
+ * same frame; the first performs its scrollHeight read and scrollTop write and
+ * the rest reuse it. A scheduling heuristic, not a deployment setting.
+ */
+const FOLLOW_FRAME_MS = 16
 
 /** Active column host when present; otherwise the view-local scroller. */
 function scrollerOf(from: HTMLElement): HTMLElement {
@@ -230,19 +239,15 @@ export function ChatView({
     overscan: virtual.overscanRows,
     scrollMargin: virtualPrefixHeight,
     scrollEndThreshold: FOLLOW_THRESHOLD,
-    onChange: (instance, sync) => {
+    onChange: (_instance, sync) => {
       // The composer seat is a real sibling after the virtual window. TanStack
       // can therefore finish measuring rows while its own virtual range is
       // already at the end but the host still has a non-virtual suffix. Keep
-      // the host's actual floor authoritative while the reader is pinned.
+      // the host's actual floor authoritative while the reader is pinned;
+      // requestFollow reuses the column observer's follow when this measurement
+      // pass and that callback land in the same frame.
       if (!virtualizationEnabled || sync || !atBottomRef.current) return
-      const el = instance.scrollElement
-      if (el === null) return
-      const floor = Math.max(0, el.scrollHeight - el.clientHeight)
-      if (Math.abs(el.scrollTop - floor) > 0.5) {
-        el.scrollTop = floor
-        observedTopRef.current = el.scrollTop
-      }
+      requestFollowRef.current()
     },
   })
   const virtualItems = virtualizationEnabled ? rowVirtualizer.getVirtualItems() : []
@@ -526,6 +531,19 @@ export function ChatView({
       chatScroll.save(null)
     }
   }
+  /** When the last pinned follow ran, so one frame's requests collapse into one. */
+  const lastFollowAtRef = useRef(Number.NEGATIVE_INFINITY)
+  // Two layout owners ask to re-pin while the reader is pinned — the
+  // virtualizer's measurement pass and the column's ResizeObserver — and each
+  // request costs a scrollHeight read plus a scrollTop write. The frame's first
+  // request performs both; the rest observe the layout it already pinned.
+  const requestFollowRef = useRef(() => {})
+  requestFollowRef.current = () => {
+    const now = performance.now()
+    if (now - lastFollowAtRef.current < FOLLOW_FRAME_MS) return
+    lastFollowAtRef.current = now
+    followRef.current?.()
+  }
   // Streaming, tool disclosures, and other flow changes resize the column;
   // the sticky composer resizes outside it. This observer owns ChatView's
   // dynamic-height follow decisions and writes only while the reader is pinned.
@@ -539,7 +557,7 @@ export function ChatView({
     const updatePrefix = (): void => {
       const measured = prefix?.offsetHeight ?? 0
       setVirtualPrefixHeight(previous => previous === measured ? previous : measured)
-      followRef.current?.()
+      requestFollowRef.current()
     }
     const observer = new ResizeObserver(updatePrefix)
     observer.observe(column)
