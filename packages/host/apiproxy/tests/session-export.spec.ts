@@ -131,6 +131,7 @@ describe('session export compression config', () => {
       sessionExportCompressionLevel: 6,
       coldBlankProbeMaxBytes: 1024,
       fileViewMaxBytes: 512 * 1024,
+      historyRangeMaxPages: 16,
       eventQueueMaxFrames: 4_096,
       eventQueueMaxBytes: 2 * 1024 * 1024,
     })
@@ -139,6 +140,7 @@ describe('session export compression config', () => {
         sessionExportCompressionLevel: 0,
         coldBlankProbeMaxBytes: 1024,
         fileViewMaxBytes: 512 * 1024,
+        historyRangeMaxPages: 16,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -147,6 +149,7 @@ describe('session export compression config', () => {
         sessionExportCompressionLevel: 9,
         coldBlankProbeMaxBytes: 1024,
         fileViewMaxBytes: 512 * 1024,
+        historyRangeMaxPages: 16,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -163,6 +166,7 @@ describe('cold blank probe config', () => {
         sessionExportCompressionLevel: 6,
         coldBlankProbeMaxBytes: 0,
         fileViewMaxBytes: 512 * 1024,
+        historyRangeMaxPages: 16,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -171,6 +175,7 @@ describe('cold blank probe config', () => {
         sessionExportCompressionLevel: 6,
         coldBlankProbeMaxBytes: 2048,
         fileViewMaxBytes: 512 * 1024,
+        historyRangeMaxPages: 16,
         eventQueueMaxFrames: 4_096,
         eventQueueMaxBytes: 2 * 1024 * 1024,
       })
@@ -187,6 +192,15 @@ describe('event queue config', () => {
     for (const value of [0, -1, 1.5]) {
       expect(() => ApiProxyService.Config({ eventQueueMaxFrames: value })).toThrow()
       expect(() => ApiProxyService.Config({ eventQueueMaxBytes: value })).toThrow()
+    }
+  })
+})
+
+describe('history range config', () => {
+  it('requires a positive integer page cap', () => {
+    expect(ApiProxyService.Config({ historyRangeMaxPages: 3 })).toMatchObject({ historyRangeMaxPages: 3 })
+    for (const value of [0, -1, 1.5]) {
+      expect(() => ApiProxyService.Config({ historyRangeMaxPages: value })).toThrow()
     }
   })
 })

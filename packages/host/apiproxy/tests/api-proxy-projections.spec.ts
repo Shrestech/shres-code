@@ -143,6 +143,29 @@ describe('session.history projections block', () => {
     expect('projections' in older.result.value).toBe(false)
   })
 
+  it('carries the block on a ranged tail read and never on a ranged older read', async () => {
+    const { ctx, session } = await harness(true)
+    ctx.sessionProjections.register(lastUserUnit())
+    seedMessages(session, 5)
+    const proxy = api(ctx)
+    const ranged = await proxy.sessions.history(request({ sessionId: session.id, toSeq: 0, maxMessages: 2 }))
+    if (!ranged.result.ok) throw new Error('history failed')
+    // A ranged read whose beforeSeq is absent is still a tail read: the range
+    // reaches back, the baseline stays at the window tail.
+    expect(ranged.result.value.events[0]?.event.seq).toBe(0)
+    expect(ranged.result.value.projections?.asOfSeq).toBe(session.seq - 1)
+    expect(ranged.result.value.projections?.values['test/last-user']).toEqual({ text: 'm4' })
+
+    const older = await proxy.sessions.history(request({
+      sessionId: session.id,
+      beforeSeq: session.seq - 1,
+      toSeq: 0,
+      maxMessages: 2,
+    }))
+    if (!older.result.ok) throw new Error('history failed')
+    expect('projections' in older.result.value).toBe(false)
+  })
+
   it('serves no block when the composition has no projection registry', async () => {
     const { ctx, session } = await harness(false)
     seedMessages(session, 2)

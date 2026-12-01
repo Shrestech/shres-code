@@ -285,6 +285,64 @@ describe('mux live view computation', () => {
     expect(page.map(event => event.seq)).toEqual(page.map((_event, index) => third.seq + index))
   })
 
+  it('reads a released window back in one call, contiguous across page boundaries', async () => {
+    const { ctx } = await harness()
+    const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    for (let turn = 1; turn <= 4; turn++) {
+      session.append('turn/start', { turn })
+      appendUserText(session, `prompt ${turn}`)
+      appendAssistantText(session, `reply ${turn}`, turn)
+    }
+    const tailPage = await api.sessions.history({
+      rpcId: RpcId('t-range-tail'),
+      payload: { sessionId: session.id, maxMessages: 2 },
+    })
+    if (!tailPage.result.ok) throw new Error('unreachable')
+    expect(tailPage.result.value.hasMore).toBe(true)
+    const tailFirst = tailPage.result.value.events[0]?.event.seq
+    expect(tailFirst).toBeGreaterThan(0)
+
+    const ranged = await api.sessions.history({
+      rpcId: RpcId('t-range'),
+      payload: { sessionId: session.id, maxMessages: 2, toSeq: 0 },
+    })
+    if (!ranged.result.ok) throw new Error('unreachable')
+    // One response carries every page the tail-first page still needed, oldest first,
+    // with no hole where a page boundary sat in the page-by-page path.
+    expect(ranged.result.value.events.map(entry => entry.event.seq))
+      .toEqual(Array.from({ length: session.events.length }, (_unused, index) => index))
+    expect(ranged.result.value.hasMore).toBe(false)
+  })
+
+  it('stops a ranged read at the deployment page cap and reports the older remainder', async () => {
+    const { ctx } = await harness()
+    const api = createApiProxy(ctx, {
+      defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+      cwd: '/tmp',
+      historyRangeMaxPages: 2,
+    })
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    for (let turn = 1; turn <= 4; turn++) {
+      session.append('turn/start', { turn })
+      appendUserText(session, `prompt ${turn}`)
+      appendAssistantText(session, `reply ${turn}`, turn)
+    }
+    const ranged = await api.sessions.history({
+      rpcId: RpcId('t-range-capped'),
+      payload: { sessionId: session.id, maxMessages: 2, toSeq: 0 },
+    })
+    if (!ranged.result.ok) throw new Error('unreachable')
+    const seqs = ranged.result.value.events.map(entry => entry.event.seq)
+    const firstSeq = seqs[0] as number
+    expect(seqs).toEqual(Array.from({ length: seqs.length }, (_unused, index) => firstSeq + index))
+    expect(seqs.length).toBeLessThan(session.events.length)
+    // The cap is a response bound, not a silent truncation: the client resumes
+    // from the oldest seq of this window.
+    expect(ranged.result.value.hasMore).toBe(true)
+  })
   it('paginates a message with many provenance sources without variadic argument expansion', async () => {
     const { ctx } = await harness()
     const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })

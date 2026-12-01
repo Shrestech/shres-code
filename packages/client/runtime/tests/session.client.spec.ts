@@ -193,7 +193,38 @@ describe('open', () => {
     expect(session.getSnapshot().pending[0]).toBe(pending)
   })
 
-  it('reloads older pages on return so an expanded window retains its scroll anchors', async () => {
+  it('restores the released window in one ranged read so scroll anchors survive the switch', async () => {
+    const { api, session } = makeSession()
+    api.onHistory = () => histResponse(plainTurn(0, 0, 'first', 'first'))
+    await session.open()
+    session.releaseHistory()
+    const reads: { beforeSeq?: number | undefined; toSeq?: number | undefined }[] = []
+    // Mirrors the Host: a read carrying toSeq keeps cutting pages back from the
+    // tail until one reaches it, and answers them as one contiguous window.
+    const hostPages = (beforeSeq: number | undefined, toSeq: number | undefined) => {
+      const pages: ReturnType<typeof plainTurn>[] = []
+      let end = beforeSeq ?? 18
+      let hasMore = true
+      while (hasMore) {
+        const first = end - 6
+        pages.push(plainTurn(first, first / 6, 'Q', 'A'))
+        hasMore = first > 0
+        if (toSeq === undefined || first <= toSeq) break
+        end = first
+      }
+      return histResponse(pages.reverse().flat(), hasMore)
+    }
+    api.onHistory = (payload) => {
+      reads.push({ beforeSeq: payload.beforeSeq, toSeq: payload.toSeq })
+      return hostPages(payload.beforeSeq, payload.toSeq)
+    }
+    await session.open()
+    expect(reads).toEqual([{ beforeSeq: undefined, toSeq: 0 }])
+    expect(chatSeqs(session.getSnapshot())).toEqual(Array.from({ length: 18 }, (_, index) => index))
+    expect(session.getSnapshot()).toMatchObject({ openState: 'open', hasMore: false })
+  })
+
+  it('continues page by page when the host stopped at its page cap', async () => {
     const { api, session } = makeSession()
     api.onHistory = () => histResponse(plainTurn(0, 0, 'first', 'first'))
     await session.open()
@@ -208,6 +239,21 @@ describe('open', () => {
     expect(beforeSeqs).toEqual([undefined, 12, 6])
     expect(chatSeqs(session.getSnapshot())).toEqual(Array.from({ length: 18 }, (_, index) => index))
     expect(session.getSnapshot()).toMatchObject({ openState: 'open', hasMore: false })
+  })
+
+  it('rejects a ranged window with a hole instead of installing it', async () => {
+    const { api, session } = makeSession()
+    api.onHistory = () => histResponse(plainTurn(0, 0, 'first', 'first'))
+    await session.open()
+    session.releaseHistory()
+    const holed = [...plainTurn(12, 2, 'Q', 'A'), ...plainTurn(0, 0, 'Q', 'A')]
+    api.onHistory = () => histResponse(holed, false)
+    await session.open()
+    // The window is one dense seq run or it is not the transcript the Host cut:
+    // installing a holed answer would leave every Conversation Context correlating
+    // across a gap that never existed.
+    expect(session.getSnapshot()).toMatchObject({ openState: 'error', nodes: [] })
+    expect(session.getSnapshot().openError?.message).toContain('discontinuous')
   })
 
   it('discards a restored older page when another session switch releases the window again', async () => {

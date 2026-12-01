@@ -144,7 +144,7 @@ export function serverRequestSchemaWith<T>(
     rpcId: rpcIdSchema,
     method: z.string(),
     payload: payload as z.ZodType<T>,
-  }) as unknown as PayloadParser<ServerRequestWith<T>>
+  })
 }
 
 /** ServerRequest full form (payload stays wide). */

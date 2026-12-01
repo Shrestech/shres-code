@@ -28,6 +28,8 @@ function bench(options: {
   /** Every registered projection unit throws on this child's payloads. */
   projectionsThrow?: true
   historyParent?: SessionId
+  /** Child transcript this bench serves; defaults to one user message. */
+  childEvents?: SessionEvent[]
 } = {}) {
   const parent = { id: PARENT }
   const child = options.childStatus === undefined
@@ -66,7 +68,7 @@ function bench(options: {
   const childHeader = {
     version: 0, id: CHILD, createdAt: 1, cwd: '/proj', parentSession: options.historyParent ?? PARENT,
   } satisfies SessionHeader
-  const childEvents = [
+  const childEvents = options.childEvents ?? [
     { type: 'user/message', seq: 0, time: 1, data: { content: [{ type: 'text', text: 'work' }], source: { kind: 'user' } } },
   ] as unknown as SessionEvent[]
   const inspect = vi.fn(() => Promise.resolve({ meta: childHeader, events: childEvents }))
@@ -162,6 +164,27 @@ describe('subagent gateway', () => {
     expect(inspect).toHaveBeenCalledWith(CHILD)
     expect(restore).toHaveBeenCalledTimes(1)
     expect(getAgent).not.toHaveBeenCalled()
+  })
+
+  it('reads a ranged window of a child transcript from one inspection', async () => {
+    const events = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, time: 2, data: { content: [{ type: 'text', text: 'a' }], source: { kind: 'user' } }, surfaceOp: 'append' },
+      { type: 'assistant/message', seq: 2, time: 3, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'b' }], source: { kind: 'model', provider: 'p', model: 'm' } } }, surfaceOp: 'append' },
+      { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } },
+      { type: 'user/message', seq: 4, time: 5, data: { content: [{ type: 'text', text: 'c' }], source: { kind: 'user' } }, surfaceOp: 'append' },
+      { type: 'assistant/message', seq: 5, time: 6, data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'd' }], source: { kind: 'model', provider: 'p', model: 'm' } } }, surfaceOp: 'append' },
+    ] as unknown as SessionEvent[]
+    const { api, inspect } = bench({ childEvents: events })
+    const response = await api.subagents.history(request({
+      parentSessionId: PARENT, childSessionId: CHILD, mode: 'continuable', maxMessages: 1, toSeq: 0,
+    }))
+    expect(response.result).toMatchObject({ ok: true, value: { hasMore: false } })
+    if (response.result.ok) {
+      expect(response.result.value.events.map(entry => entry.event.seq)).toEqual([0, 1, 2, 3, 4, 5])
+    }
+    // One detached inspection answers every page of the range.
+    expect(inspect).toHaveBeenCalledTimes(1)
   })
 
   it('serves a live child from the in-memory snapshot and the watermark projections', async () => {

@@ -51,6 +51,7 @@ export const subagentHistoryRequestSchema = z.object({
   childSessionId: sessionIdSchema,
   mode: z.union([z.literal('one-shot'), z.literal('continuable')]),
   beforeSeq: z.number().int().nonnegative().optional(),
+  toSeq: z.number().int().nonnegative().optional(),
   maxMessages: z.number().int().positive().optional(),
 }) satisfies z.ZodType<Wire<RequestPayload<'subagent.history'>>>
 

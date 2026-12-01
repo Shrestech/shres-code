@@ -298,15 +298,30 @@ export interface SessionsApi {
    * Each entry pairs the raw SessionEvent with the host-computed view (tool events whose
    * presenter produced one, evaluated against the registry at pagination time); the client
    * rebuilds the surface from the events with the shared fold.
+   *
+   * `toSeq` makes one call read several consecutive pages: the Host keeps cutting
+   * back until a page reaches an event at or below `toSeq`, the log start, or the
+   * deployment's page cap (`historyRangeMaxPages`), and answers the pages' events
+   * as one contiguous window. Every page is cut from the same log snapshot, so the
+   * window cannot contain a hole, and the answer's `hasMore` reports whether
+   * anything remains older than the returned window. Without `toSeq` the call
+   * reads exactly one page, so `hasMore` then reports whether that page is the
+   * oldest part of the log.
+   *
    * The tail page — and only the tail page — additionally carries `projections`
    * when the deployment mounts the session-projection registry: every moment
-   * the client needs a fresh baseline already pulls the tail page, and
-   * loadOlder (the only beforeSeq path) is the only path that never needs one.
-   * A deployment without the registry serves histories without the block.
+   * the client needs a fresh baseline already pulls the tail page. A ranged read
+   * whose `beforeSeq` is absent is still a tail read and carries it; a
+   * deployment without the registry serves histories without the block.
    * Reading history uses an attached Session or persistence inspection and
    * never resumes or publishes an Agent.
    */
-  history(request: RpcRequest<{ sessionId: SessionId; beforeSeq?: number; maxMessages?: number }>):
+  history(request: RpcRequest<{
+    sessionId: SessionId
+    beforeSeq?: number
+    toSeq?: number
+    maxMessages?: number
+  }>):
   Promise<RpcResponse<{ events: HistoryEntry[]; hasMore: boolean; projections?: SessionProjectionsBlock }>>
 
   /**

@@ -152,6 +152,21 @@ describe('createFixtureApi', () => {
       .resolves.toMatchObject({ result: { ok: false, error: { code: 'cancelled' } } })
   })
 
+  it('answers a ranged read as one contiguous window bounded by its page cap', async () => {
+    const api = createFixtureApi()
+    const tail = await api.sessions.history(req({ sessionId: sid('fx-alpha'), maxMessages: 10 }))
+    if (!tail.result.ok) throw new Error('history failed')
+    const ranged = await api.sessions.history(req({ sessionId: sid('fx-alpha'), maxMessages: 10, toSeq: 0 }))
+    if (!ranged.result.ok) throw new Error('ranged failed')
+    const seqs = ranged.result.value.events.map(entry => entry.event.seq)
+    // Same contract as the Host: pages cut back from the tail until the range
+    // reaches toSeq, and the answer's seqs are one dense run.
+    expect(seqs[0]).toBe(0)
+    expect(seqs).toEqual(Array.from({ length: seqs.length }, (_unused, index) => index))
+    expect(ranged.result.value.hasMore).toBe(false)
+    expect(seqs.length).toBeGreaterThan(tail.result.value.events.length)
+  })
+
   it('pages history backwards on message-boundary cuts with seq-contiguous stitching', async () => {
     const api = createFixtureApi()
     const tail = await api.sessions.history(req({ sessionId: sid('fx-alpha'), maxMessages: 10 }))

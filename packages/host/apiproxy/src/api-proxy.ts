@@ -119,6 +119,15 @@ import { canOpenNativePath, openNativePath, openNativeTextFile } from './native-
 /** Page size when history is called without maxMessages. */
 const DEFAULT_MAX_MESSAGES = 50
 
+/**
+ * Pages one ranged history read may cut by default. The bound exists because
+ * a ranged read asks the Host to walk back to a caller-chosen seq in one
+ * response; a client restoring a deeply paged window therefore gets a bounded
+ * answer and continues from the returned `hasMore`, instead of the response
+ * growing with whatever a user once scrolled through.
+ */
+export const DEFAULT_HISTORY_RANGE_MAX_PAGES = 16
+
 /** Maximum buffered event frames per live mux or host stream by default. */
 export const DEFAULT_EVENT_QUEUE_MAX_FRAMES = 4_096
 
@@ -873,6 +882,8 @@ export interface ApiProxyDefaults {
   sessionExportCompressionLevel?: SessionLogCompressionLevel
   /** Maximum artifact size eligible for one cold blankness read. */
   coldBlankProbeMaxBytes?: number
+  /** Maximum pages one ranged history read may return. */
+  historyRangeMaxPages?: number
   /** Maximum buffered frames per live mux or host event stream. */
   eventQueueMaxFrames?: number
   /** Maximum serialized server-request bytes buffered per live mux or host event stream. */
@@ -1019,22 +1030,65 @@ function backscanArgs(events: readonly SessionEvent[], callId: string): { name: 
   return undefined
 }
 
-/** Render one detached history page through the same presenter path as ordinary history. */
-function historyPage(
+/** One transcript read: where its newest page ends and the optional lower bound it stops at. */
+interface HistoryRead {
+  /** Exclusive upper seq of the newest page; absent reads the window tail. */
+  beforeSeq?: number | undefined
+  /** Oldest seq the read must reach before it may stop; absent reads one page. */
+  toSeq?: number | undefined
+  /** Message quota per page; absent uses the default page size. */
+  maxMessages?: number | undefined
+}
+
+/**
+ * Render one transcript read through the same presenter path as ordinary
+ * history, cutting consecutive pages from ONE snapshot of the log.
+ *
+ * Every page is a cut of the same `events` array, so a read that reaches
+ * `toSeq` returns pages that are contiguous by construction: no event can be
+ * appended between two cuts, and a client restoring a released window needs
+ * one round trip instead of one per page. Rendering stays per page, so a tool
+ * result pairs with a call from its own page exactly as it does for a
+ * single-page read.
+ * @param ctx - context whose presenter registry renders each entry.
+ * @param events - the transcript snapshot this read slices.
+ * @param read - the page cut, the lower bound, and the page size.
+ * @param maxPages - maximum pages one read may return (the response bound).
+ * @param scope - preset scope for presenter lookup, or undefined for global.
+ * @returns the pages' events oldest-first, and whether older events remain before them.
+ */
+function historyRead(
   ctx: Context,
   events: readonly SessionEvent[],
-  beforeSeq: number | undefined,
-  maxMessages: number | undefined,
+  read: HistoryRead,
+  maxPages: number,
   scope?: ScopeKey,
 ): { events: HistoryEntry[]; hasMore: boolean } {
-  const page = paginate(events, beforeSeq, maxMessages ?? DEFAULT_MAX_MESSAGES)
-  return {
-    events: page.events.map((event) => {
+  const maxMessages = read.maxMessages ?? DEFAULT_MAX_MESSAGES
+  const pages: HistoryEntry[][] = []
+  let beforeSeq = read.beforeSeq
+  let hasMore = true
+  while (hasMore && pages.length < maxPages) {
+    const page = paginate(events, beforeSeq, maxMessages)
+    const firstSeq = page.events[0]?.seq
+    /* v8 ignore next 3 -- paginate returns an empty page only with hasMore false, so the first page always has an event. */
+    if (firstSeq === undefined) {
+      hasMore = false
+      break
+    }
+    /* v8 ignore next 3 -- paginate slices one seq-ordered log, so a cut below a page's first seq always ends one seq under it. */
+    if (beforeSeq !== undefined && page.events.at(-1)?.seq !== beforeSeq - 1) {
+      throw new Error(`history pages are not contiguous at seq ${beforeSeq}`)
+    }
+    pages.push(page.events.map((event) => {
       const view = viewFor(ctx, event, callId => backscanArgs(page.events, callId), scope)
       return { event, ...view === undefined ? {} : { view } }
-    }),
-    hasMore: page.hasMore,
+    }))
+    hasMore = page.hasMore
+    if (read.toSeq === undefined || firstSeq <= read.toSeq) break
+    beforeSeq = firstSeq
   }
+  return { events: pages.reverse().flat(), hasMore }
 }
 
 /**
@@ -1327,6 +1381,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   const coldBlankProbeMaxBytes = defaults.coldBlankProbeMaxBytes
     ?? DEFAULT_COLD_BLANK_PROBE_MAX_BYTES
   const fileViewMaxBytes = defaults.fileViewMaxBytes ?? DEFAULT_FILE_VIEW_MAX_BYTES
+  const historyRangeMaxPages = defaults.historyRangeMaxPages ?? DEFAULT_HISTORY_RANGE_MAX_PAGES
   const eventQueueMaxFrames = defaults.eventQueueMaxFrames ?? DEFAULT_EVENT_QUEUE_MAX_FRAMES
   const eventQueueMaxBytes = defaults.eventQueueMaxBytes ?? DEFAULT_EVENT_QUEUE_MAX_BYTES
   /** The seed model each create/resume declares; re-read so it never goes stale. */
@@ -2545,7 +2600,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
       },
 
       async history(request) {
-        const { sessionId, beforeSeq, maxMessages } = request.payload
+        const { sessionId, beforeSeq, toSeq, maxMessages } = request.payload
         try {
           const source = await historySourceFor(sessionId)
           // Both awaits happen BEFORE the cut. Ensuring the recorded
@@ -2556,7 +2611,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
           // at N with a baseline folded to N+1.
           const scope = await presenterScopeFor(sessionId, sourceSession(source))
           const cut = historyCutOf(source, beforeSeq === undefined)
-          const page = historyPage(ctx, cut.events, beforeSeq, maxMessages, scope)
+          const page = historyRead(ctx, cut.events, { beforeSeq, toSeq, maxMessages }, historyRangeMaxPages, scope)
           return ok(request, {
             events: page.events,
             hasMore: page.hasMore,
@@ -3008,7 +3063,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
 
       async history(request, signal) {
         const {
-          parentSessionId, childSessionId, mode, beforeSeq, maxMessages,
+          parentSessionId, childSessionId, mode, beforeSeq, toSeq, maxMessages,
         } = request.payload
         const verified = await catalogChild(ctx, {
           parentSessionId, childSessionId, mode,
@@ -3071,7 +3126,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             details: { childSessionId },
           })
         }
-        const page = historyPage(ctx, events, beforeSeq, maxMessages)
+        const page = historyRead(ctx, events, { beforeSeq, toSeq, maxMessages }, historyRangeMaxPages)
         return ok(request, { ...page, ...projections === undefined ? {} : { projections } })
       },
 

@@ -684,15 +684,28 @@ export class Session implements SessionFace {
     }
   }
 
-  /** Reload a released window far enough back to preserve saved scroll anchors. */
+  /**
+   * Reload a released window far enough back to preserve saved scroll anchors.
+   *
+   * The remembered first seq travels as `toSeq`, so a Host that serves ranges
+   * answers the whole window in one round trip. The page-by-page path below
+   * remains for a Host that stopped at its page cap before reaching that seq:
+   * it continues from the oldest event already received and stops the same way.
+   */
   private async openHistory(generation: number): ReturnType<Session['history']> {
-    const response = await this.history({ maxMessages: PAGE_MESSAGES })
-    if (!response.result.ok || generation !== this.openGeneration || this.releasedBaseSeq === undefined) return response
+    const releasedBaseSeq = this.releasedBaseSeq
+    const response = await this.history({
+      maxMessages: PAGE_MESSAGES,
+      ...releasedBaseSeq === undefined ? {} : { toSeq: releasedBaseSeq },
+    })
+    if (!response.result.ok || generation !== this.openGeneration) return response
     const value = response.result.value
+    assertContiguousWindow(value.events)
+    if (releasedBaseSeq === undefined) return response
     const pages = [value.events]
     let firstSeq = value.events[0]?.event.seq
     let hasMore = value.hasMore
-    while (hasMore && firstSeq !== undefined && firstSeq > this.releasedBaseSeq) {
+    while (hasMore && firstSeq !== undefined && firstSeq > releasedBaseSeq) {
       const older = await this.history({ beforeSeq: firstSeq, maxMessages: PAGE_MESSAGES })
       if (generation !== this.openGeneration || !older.result.ok) return older
       const page = older.result.value
@@ -833,7 +846,7 @@ export class Session implements SessionFace {
   }
 
   /** Select ordinary or addressed history transport from the stored browser fact. */
-  private history(payload: { beforeSeq?: number; maxMessages?: number }): Promise<RpcResponse<{
+  private history(payload: { beforeSeq?: number; toSeq?: number; maxMessages?: number }): Promise<RpcResponse<{
     events: HistoryEntry[]
     hasMore: boolean
     projections?: ProjectionsBaseline
@@ -841,6 +854,24 @@ export class Session implements SessionFace {
     return this.address === undefined
       ? this.api.sessions.history({ sessionId: this.sessionId, ...payload })
       : this.api.subagents.history({ ...this.address, ...payload })
+  }
+}
+
+/**
+ * Reject a history window that is not one dense seq run.
+ *
+ * The Host cuts every page of a read from one log snapshot, so consecutive
+ * seqs are what makes the window a contiguous transcript range: a hole means
+ * the response mixed two moments, and installing it would leave every
+ * Conversation Context correlating across a gap that never existed.
+ * @param entries - the history window about to be installed.
+ */
+function assertContiguousWindow(entries: readonly HistoryEntry[]): void {
+  const firstSeq = entries[0]?.event.seq
+  if (firstSeq === undefined) return
+  for (let index = 1; index < entries.length; index++) {
+    const seq = (entries[index] as HistoryEntry).event.seq
+    if (seq !== firstSeq + index) throw new Error(`history window discontinuous at seq ${seq}`)
   }
 }
 

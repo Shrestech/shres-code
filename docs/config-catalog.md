@@ -1058,6 +1058,13 @@ export interface Config {
    * @default 524288
    */
   fileViewMaxBytes?: number
+  /**
+   * Maximum pages one ranged history read may return (`session.history` with
+   * `toSeq`): the bound on how much transcript a single response carries
+   * before the client continues from the returned `hasMore`.
+   * @default 16
+   */
+  historyRangeMaxPages?: number
   /** Maximum buffered frames per live mux or host event stream; overflow closes that stream for reconnect. */
   eventQueueMaxFrames?: number
   /**
@@ -1070,7 +1077,7 @@ export interface Config {
 }
 ```
 
-Source: [`packages/host/apiproxy/src/index.ts:48`](../packages/host/apiproxy/src/index.ts)
+Source: [`packages/host/apiproxy/src/index.ts:49`](../packages/host/apiproxy/src/index.ts)
 
 <a id="shres-codeshres-code-host-directory-picker-browse"></a>
 
