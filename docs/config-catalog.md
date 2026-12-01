@@ -1060,12 +1060,17 @@ export interface Config {
   fileViewMaxBytes?: number
   /** Maximum buffered frames per live mux or host event stream; overflow closes that stream for reconnect. */
   eventQueueMaxFrames?: number
-  /** Maximum serialized server-request bytes buffered per live mux or host event stream; overflow closes that stream for reconnect. */
+  /**
+   * Maximum serialized server-request bytes buffered per live mux or host event
+   * stream; overflow closes that stream for reconnect. Each retained frame also
+   * keeps the serialized text those bytes were counted from, so a queue at this
+   * cap holds roughly twice this many bytes of memory.
+   */
   eventQueueMaxBytes?: number
 }
 ```
 
-Source: [`packages/host/apiproxy/src/index.ts:47`](../packages/host/apiproxy/src/index.ts)
+Source: [`packages/host/apiproxy/src/index.ts:48`](../packages/host/apiproxy/src/index.ts)
 
 <a id="shres-codeshres-code-host-directory-picker-browse"></a>
 

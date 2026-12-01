@@ -35,7 +35,7 @@ export { AbstractApiClient, InProcessApiClient } from './fetch/client.ts'
 export type { IApiClient } from './fetch/client.ts'
 export { createApiProxy } from './api-proxy.ts'
 export type { ApiProxyDefaults } from './api-proxy.ts'
-export { serverRequestBytes, serverRequestLine } from './server-request.ts'
+export { serverRequestLine } from './server-request.ts'
 
 declare module '@shres-code/cordis' {
   interface Context {
@@ -74,7 +74,12 @@ export interface Config {
   fileViewMaxBytes?: number
   /** Maximum buffered frames per live mux or host event stream; overflow closes that stream for reconnect. */
   eventQueueMaxFrames?: number
-  /** Maximum serialized server-request bytes buffered per live mux or host event stream; overflow closes that stream for reconnect. */
+  /**
+   * Maximum serialized server-request bytes buffered per live mux or host event
+   * stream; overflow closes that stream for reconnect. Each retained frame also
+   * keeps the serialized text those bytes were counted from, so a queue at this
+   * cap holds roughly twice this many bytes of memory.
+   */
   eventQueueMaxBytes?: number
 }
 
