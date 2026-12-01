@@ -21,8 +21,9 @@
  * {@link renderTexToReact} — the same plain-then-upgrade shape the lazy
  * grammar set uses in `highlight.ts`. An import that fails (an unreachable
  * chunk, a blocked CDN path) leaves math as readable TeX source: the failure is
- * reported once, the latch resets so a later math node retries, and nothing in
- * the transcript breaks.
+ * reported once, the latch reopens on a doubling backoff, and nothing in the
+ * transcript breaks. Every streaming chunk re-renders the math tail, so the
+ * backoff — not the render rate — decides how often a failed import is retried.
  */
 
 import { createElement, useMemo, useSyncExternalStore } from 'react'
@@ -33,12 +34,26 @@ type KatexImport = typeof import('katex')
 /** KaTeX's default export — the module's own `renderToString` surface. */
 type KatexEngine = KatexImport['default']
 
+/**
+ * Delay before the first retry of a failed engine import, doubled on each
+ * consecutive failure up to {@link RETRY_MAX_DELAY_MS}. A fixed scheduling
+ * heuristic, not a deployment setting.
+ */
+const RETRY_BASE_DELAY_MS = 1_000
+
+/** Ceiling on the retry backoff, so an unreachable chunk is re-requested at a bounded rate. */
+const RETRY_MAX_DELAY_MS = 30_000
+
 /** The engine once loaded, so every later math node typesets synchronously. */
 let engine: KatexEngine | undefined
 /** Whether the dynamic import has been started, so it is requested exactly once. */
 let requested = false
 /** Whether a failed import has been reported, so a math-heavy session logs it once. */
 let failureReported = false
+/** Consecutive failed imports, which set the next retry's backoff. */
+let failedImports = 0
+/** Earliest time the next import attempt may start. */
+let retryAt = 0
 /** Subscribers re-rendered after the engine registers (React callers). */
 const listeners = new Set<() => void>()
 /** Bumped when the engine lands; the `useSyncExternalStore` snapshot. */
@@ -74,7 +89,9 @@ export function katexLoadCount(): number {
  */
 function ensureEngine(): KatexEngine | undefined {
   if (engine !== undefined) return engine
-  if (!requested) {
+  // Re-renders arrive per streaming chunk; the backoff, not the render rate,
+  // decides when a failed import is retried.
+  if (!requested && Date.now() >= retryAt) {
     requested = true
     void Promise.all([import('katex'), import('katex/dist/katex.min.css')])
       .then(([module]) => {
@@ -83,10 +100,13 @@ function ensureEngine(): KatexEngine | undefined {
         for (const listener of listeners) listener()
       })
       .catch((error: unknown) => {
-        // Math stays readable as its TeX source. Reset the latch so a later math
-        // node retries the import, and report once: a transcript with many math
-        // nodes would otherwise repeat the same failure per node.
+        // Math stays readable as its TeX source. Reopen the latch behind the
+        // backoff so a later math node retries the import, and report once: a
+        // transcript with many math nodes would otherwise repeat the same
+        // failure per node and, while streaming, per chunk.
         requested = false
+        failedImports += 1
+        retryAt = Date.now() + Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** (failedImports - 1))
         if (failureReported) return
         failureReported = true
         console.error('math rendering: the KaTeX module failed to load; showing TeX source', error)
