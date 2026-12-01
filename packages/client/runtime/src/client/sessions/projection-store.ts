@@ -116,8 +116,8 @@ export class ProjectionValueStore {
   }
 
   /**
-   * Subscribe to any-key changes (microtask-batched) — the manager's list
-   * rebuild channel.
+   * Subscribe to any-key changes (microtask-batched). The session manager
+   * turns this callback into one list publication per animation frame.
    * @param listener - change callback.
    * @returns the unsubscribe function.
    */
@@ -130,12 +130,14 @@ export class ProjectionValueStore {
    * @param key - projection key.
    * @param value - whole value computed by the host unit.
    * @param seq - the unit's watermark at emission.
+   * @returns whether the row changed. A seq that does not win leaves the store unchanged.
    */
-  apply(key: string, value: unknown, seq: number): void {
+  apply(key: string, value: unknown, seq: number): boolean {
     const row = this.rows.get(key)
-    if (row !== undefined && seq <= row.seq) return // higher seq wins; replays and stale frames drop
+    if (row !== undefined && seq <= row.seq) return false // higher seq wins; replays and stale frames drop
     this.rows.set(key, { value, seq })
     this.changed(key)
+    return true
   }
 
   /**

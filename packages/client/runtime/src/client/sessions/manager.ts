@@ -151,11 +151,17 @@ export class SessionManager {
   private selected: SessionId | undefined
 
   private listSnapshotCache: SessionListSnapshot
+  /** True after the constructor publishes the first snapshot, so a no-op rebuild can return it. */
+  private listSnapshotReady = false
   /** Entry-identity cache (reference stability): list rebuilds reuse the previous entry
    *  object when every field matches — wire refreshes mint all-new summary objects, so identity
    *  must be recovered by value or every SessionListItem memo misses on every refresh. */
   private entryCache = new Map<SessionId, SessionListEntry>()
   private itemsCache: readonly SessionListEntry[] = []
+  /** Last catalog record handed to list readers. Reused while every catalog value is the same object. */
+  private catalogsView: Readonly<Record<SessionId, SubagentCatalogSnapshot>> = {}
+  /** Last jobs record handed to list readers. Reused while every job array is the same object. */
+  private jobsView: Readonly<Record<SessionId, readonly JobView[]>> = {}
   private readonly notifier = new Notifier(() => {
     this.listSnapshotCache = this.buildListSnapshot()
   })
@@ -174,6 +180,7 @@ export class SessionManager {
     this.selected = restoredSelection
     if (restoredAddress !== undefined) this.addresses.set(restoredAddress.childSessionId, restoredAddress)
     this.listSnapshotCache = this.buildListSnapshot()
+    this.listSnapshotReady = true
   }
 
   // ---- Selection ----
@@ -332,9 +339,10 @@ export class SessionManager {
     let store = this.projectionStores.get(sessionId)
     if (store === undefined) {
       store = new ProjectionValueStore()
-      // List rows project off store keys (title); any-key changes re-enter
-      // the manager's own batched rebuild channel.
-      store.subscribeAny(() => { this.notifier.markDirty() })
+      // List rows read projection values. The listener uses the frame channel:
+      // markDirty would replace a pending animation frame with a microtask
+      // and publish once per turn.
+      store.subscribeAny(() => { this.notifier.markFrameDirty() })
       this.projectionStores.set(sessionId, store)
     }
     return store
@@ -695,11 +703,12 @@ export class SessionManager {
     }
     if (frame.type === 'session/projection') {
       // Finished host-computed value: land it in the resident store whether or
-      // not the Session is instantiated (list rows read the 'title' key). The
-      // synchronous markDirty keeps the list snapshot same-tick fresh (the
-      // store's own any-key channel is microtask-batched).
-      this.projectionStore(frame.sessionId).apply(frame.key, frame.value, frame.seq)
-      this.notifier.markDirty()
+      // not the Session is instantiated (list rows read the 'title' key).
+      // The dirty bit makes getListSnapshot rebuild in this turn. Publication
+      // waits for one animation frame so a projection storm flushes once.
+      // A seq that does not win does not publish.
+      const changed = this.projectionStore(frame.sessionId).apply(frame.key, frame.value, frame.seq)
+      if (changed) this.notifier.markFrameDirty()
       return
     }
     if (frame.type === 'session/jobs') {
@@ -1058,27 +1067,69 @@ export class SessionManager {
       this.entryCache.set(entry.sessionId, entry)
       return entry
     })
+    const live = new Set<SessionId>()
+    for (const entry of items) live.add(entry.sessionId)
     for (const id of this.entryCache.keys()) {
-      if (!items.some(e => e.sessionId === id)) this.entryCache.delete(id)
+      if (!live.has(id)) this.entryCache.delete(id)
     }
     const sameOrder = items.length === this.itemsCache.length && items.every((e, i) => e === this.itemsCache[i])
     if (!sameOrder) this.itemsCache = items
     const selected = this.selected
-    const current = selected !== undefined
-      && (items.some(item => item.sessionId === selected) || this.addresses.has(selected))
+    const current = selected !== undefined && (live.has(selected) || this.addresses.has(selected))
       ? selected
       : undefined
+    const subagentsByParent = mapRecord(this.catalogs, this.catalogsView)
+    this.catalogsView = subagentsByParent
+    const jobsBySession = mapRecord(this.jobsBySession, this.jobsView)
+    this.jobsView = jobsBySession
+    const currentAddress = current === undefined ? undefined : this.addresses.get(current)
+    const previous = this.listSnapshotCache
+    if (this.listSnapshotReady
+      && previous.items === this.itemsCache
+      && previous.current === current
+      && previous.state === this.listState
+      && previous.phase === this.listPhase
+      && previous.error === this.listError
+      && previous.subagentsByParent === subagentsByParent
+      && previous.jobsBySession === jobsBySession
+      && previous.currentAddress === currentAddress) {
+      return previous
+    }
     return {
       items: this.itemsCache,
       current,
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,
-      subagentsByParent: Object.fromEntries(this.catalogs),
-      jobsBySession: Object.fromEntries(this.jobsBySession),
-      currentAddress: current === undefined ? undefined : this.addresses.get(current),
+      subagentsByParent,
+      jobsBySession,
+      currentAddress,
     }
   }
+}
+
+/**
+ * One record for a map, reused while every value is still the same object.
+ * @param source - the live map.
+ * @param previous - the record last returned for this map.
+ * @returns `previous` when the map's entries are unchanged.
+ */
+function mapRecord<K extends string, V>(
+  source: ReadonlyMap<K, V>,
+  previous: Readonly<Record<K, V>>,
+): Readonly<Record<K, V>> {
+  const keys = Object.keys(previous)
+  if (keys.length === source.size) {
+    let same = true
+    for (const [key, value] of source) {
+      if (!Object.is(previous[key], value)) {
+        same = false
+        break
+      }
+    }
+    if (same) return previous
+  }
+  return Object.fromEntries(source) as Record<K, V>
 }
 
 /** Apply one list mutation without deriving display order. */

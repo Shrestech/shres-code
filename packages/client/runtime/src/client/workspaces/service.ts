@@ -365,6 +365,15 @@ export class WorkspaceRuntime implements IWorkspaces {
     if (sessions.current !== undefined && workspace.archivedSessionIds.includes(sessions.current)) {
       this.sessions.clear()
     }
+    const recentWorkspaceId = baselinesReady ? recentWorkspace(workspace.items, sessions.byId) : undefined
+    const previous = this.list.getSnapshot()
+    if (previous.items === workspace.items
+      && previous.archivedSessionIds === workspace.archivedSessionIds
+      && previous.state === workspace.state
+      && previous.phase === workspace.phase
+      && previous.error === workspace.error
+      && previous.baselinesReady === baselinesReady
+      && previous.recentWorkspaceId === recentWorkspaceId) return
     this.list.set({
       items: workspace.items,
       archivedSessionIds: workspace.archivedSessionIds,
@@ -372,7 +381,7 @@ export class WorkspaceRuntime implements IWorkspaces {
       phase: workspace.phase,
       error: workspace.error,
       baselinesReady,
-      recentWorkspaceId: baselinesReady ? recentWorkspace(workspace.items, sessions.byId) : undefined,
+      recentWorkspaceId,
     })
   }
 }
