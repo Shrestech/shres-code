@@ -302,8 +302,8 @@ function evictOldest(retained: Iterable<[string, string]>): void {
 /**
  * Record one finished pass, dropping the oldest entries past {@link CACHE_LIMIT}
  * or {@link CACHE_CHAR_LIMIT}. A single pass larger than the whole character
- * budget is returned to its caller but not retained, so no one fence can evict
- * the entire memo.
+ * budget is the last entry left when the eviction pass runs out of older
+ * entries, so it is returned to its caller and not retained.
  * @param code - the source text the pass ran on.
  * @param lang - the language hint the pass used.
  * @param html - the markup the pass produced.
@@ -316,7 +316,6 @@ function rememberHighlight(code: string, lang: string | undefined, html: string)
     cache.delete(key)
     cacheChars -= key.length + previous.length
   }
-  if (chars > CACHE_CHAR_LIMIT) return
   cache.set(key, html)
   cacheChars += chars
   evictOldest([...cache.entries()])

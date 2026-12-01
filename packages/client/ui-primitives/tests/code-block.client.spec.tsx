@@ -59,6 +59,14 @@ describe('highlightToHtml', () => {
     expect(cachedHighlightToHtml('const bound = 0', 'ts')).toBeUndefined()
   })
 
+  it('re-records a repeated pass without retaining it twice', () => {
+    const html = highlightToHtml('const repeated = 1', 'ts')
+    // The same source and hint again: the entry moves to the newest slot with
+    // one copy of its characters, so a replay still renders from the memo.
+    expect(highlightToHtml('const repeated = 1', 'ts')).toBe(html)
+    expect(cachedHighlightToHtml('const repeated = 1', 'ts')).toBe(html)
+  })
+
   it('keeps the memo bounded by retained characters as well as entry count', { timeout: 120_000 }, () => {
     // A fence far below the character budget, repeated, still keeps the most
     // recent passes: the byte bound never turns a small pass into a miss.
