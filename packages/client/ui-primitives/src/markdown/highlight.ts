@@ -251,6 +251,45 @@ const warmupTimer = setTimeout(() => { highlighter() }, 0)
 ;(warmupTimer as { unref?: () => void }).unref?.()
 
 /**
+ * Completed passes, keyed by language hint and source, so a remount or a repeat
+ * of an already-highlighted fence renders its markup in the commit instead of
+ * waiting for another idle slice. Bounded because a long session renders many
+ * distinct fences and none of these entries is needed after the row is gone.
+ */
+const CACHE_LIMIT = 32
+const cache = new Map<string, string>()
+
+/** The memo key for one source and language hint. */
+function cacheKey(code: string, lang: string | undefined): string {
+  return `${lang ?? ''}\u0000${code}`
+}
+
+/**
+ * The markup a previous {@link highlightToHtml} pass produced for this source
+ * and language hint, for a caller that renders synchronously on a hit.
+ * @param code - the source text.
+ * @param lang - the language hint.
+ * @returns the highlighted HTML, or undefined when this pair has not been highlighted.
+ */
+export function cachedHighlightToHtml(code: string, lang: string | undefined): string | undefined {
+  return cache.get(cacheKey(code, lang))
+}
+
+/**
+ * Record one finished pass, dropping the oldest entry past {@link CACHE_LIMIT}.
+ * @param code - the source text the pass ran on.
+ * @param lang - the language hint the pass used.
+ * @param html - the markup the pass produced.
+ */
+function rememberHighlight(code: string, lang: string | undefined, html: string): void {
+  const key = cacheKey(code, lang)
+  cache.delete(key)
+  cache.set(key, html)
+  const oldest = cache.keys().next()
+  if (cache.size > CACHE_LIMIT && !oldest.done) cache.delete(oldest.value)
+}
+
+/**
  * Highlight `code` into shiki's HTML (a single `<pre class="shiki">` tree)
  * when `lang` maps to a registered grammar; `undefined` means the caller
  * renders its plain fallback. A lazy grammar not yet loaded returns `undefined`
@@ -264,7 +303,9 @@ export function highlightToHtml(code: string, lang: string | undefined): string 
   const resolved = lang === undefined ? undefined : LANG_ALIASES.get(lang.toLowerCase())
   if (resolved === undefined) return undefined
   if (!ensureGrammar(resolved)) return undefined
-  return highlighter().codeToHtml(code, { lang: resolved, theme: 'css-variables' })
+  const html = highlighter().codeToHtml(code, { lang: resolved, theme: 'css-variables' })
+  rememberHighlight(code, lang, html)
+  return html
 }
 
 /**

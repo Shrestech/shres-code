@@ -39,6 +39,17 @@ export function terminalBlockLabels(t: TranslateNS<'conversation'>): TerminalBlo
 }
 
 /**
+ * Output lines the chat row's expanded terminal body draws before its own
+ * expand control reveals the rest. The row body sits inside a scrolling
+ * container, so the cap bounds what one commit renders rather than how tall the
+ * card looks: a command that printed tens of thousands of lines would otherwise
+ * build every one of those rows, and parse every one of their ANSI runs, the
+ * first time the row opened. The details panel keeps the primitive's default
+ * and stays the full-height reading surface.
+ */
+export const CHAT_TERMINAL_BODY_MAX_LINES = 200
+
+/**
  * The {@link TerminalBlock} props this derivation owns. Picked off the
  * primitive's props so the two stay in step; `home` is absent because the web
  * client has no home path for the session host (a cwd renders as its last

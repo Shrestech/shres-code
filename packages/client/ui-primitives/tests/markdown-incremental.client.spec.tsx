@@ -4,13 +4,41 @@
 // mount of the same prefix shows, while reusing the frozen blocks' DOM nodes
 // instead of remounting them.
 import { cleanup, render } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { Root, RootContent } from 'mdast'
 import { MarkdownText } from '@shres-code/shres-code-client-ui-primitives'
 import { IncrementalMarkdownParser } from '../src/markdown/incremental.ts'
 import { parseGfm } from '../src/markdown/parse.ts'
+import { awaitKatexEngine } from './katex-ready.tsx'
 
 afterEach(cleanup)
+
+/**
+ * A grammar that records the source it is handed, so a test can assert which
+ * frames re-parse the tail and which extend it in place.
+ * @param calls - collects each parsed source text.
+ * @returns the recording grammar.
+ */
+function recording(calls: string[]): (text: string) => Root {
+  return (text: string): Root => {
+    calls.push(text)
+    return parseGfm(text)
+  }
+}
+// The settle-after-streaming case renders math, which needs the on-demand engine.
+beforeAll(awaitKatexEngine)
+
+/**
+ * Drop parse-slice positions so two block lists are comparable: an extended
+ * fence node carries none (its span no longer describes the block), and offsets
+ * elsewhere are relative to whichever slice produced them. Parity is about the
+ * block content and order a reader sees.
+ * @param nodes - the blocks to normalize.
+ * @returns the same blocks as plain JSON without `position` keys.
+ */
+function withoutPositions(nodes: readonly RootContent[]): string {
+  return JSON.stringify(nodes, (key, value: unknown) => (key === 'position' ? undefined : value))
+}
 
 /**
  * A many-block document exercising every freeze-sensitive construct. The
@@ -209,6 +237,156 @@ describe('freeze dynamics around frontier-sensitive constructs', () => {
     expect(frozenList?.type === 'list' && frozenList.children).toHaveLength(3)
   })
 
+  it('extends an open fence in place instead of re-parsing its body', () => {
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = 'p1.\n\n```ts\nconst a = 1'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    for (const line of ['\nconst b = 2', '\n\nconst c = 3', '\n// tail']) {
+      text += line
+      const grown = parser.update(text)
+      // The fence swallows the appended lines, so the tail body is extended from
+      // the parsed block rather than re-parsed.
+      expect(calls).toHaveLength(parsesAfterFirstFrame)
+      const last = grown.tail[grown.tail.length - 1]
+      expect(last?.node.type === 'code' && last.node.value).toBe(text.slice(text.indexOf('const a = 1')))
+    }
+    // The frame that brings the closing fence parses the tail once more.
+    text += '\n```\n\nafter.'
+    const closed = parser.update(text)
+    expect(calls).toHaveLength(parsesAfterFirstFrame + 1)
+    expect(closed.tail.map(block => block.node.type)).toEqual(['code', 'paragraph'])
+  })
+
+  it('renders an extended fence exactly like a fresh mount at every prefix', () => {
+    const body = Array.from({ length: 24 }, (_, index) => 'row ' + String(index))
+    const doc = 'Intro paragraph.\n\n' + '```ts\n' + body.join('\n') + '\n```\n\nOutro paragraph.\n'
+    const live = render(<MarkdownText text="" streaming />)
+    for (let end = 5; end < doc.length + 5; end += 5) {
+      const prefix = doc.slice(0, Math.min(end, doc.length))
+      live.rerender(<MarkdownText text={prefix} streaming />)
+      const fresh = render(<MarkdownText text={prefix} streaming />)
+      expect(live.container.innerHTML).toBe(fresh.container.innerHTML)
+      fresh.unmount()
+    }
+    live.unmount()
+  })
+
+  it('keeps fast-pathing a body that only resembles a closing fence', () => {
+    // Inside a tilde fence a backtick line is literal, and trailing spaces on a
+    // marker line still close the fence only when the marker matches.
+    const doc = ['~~~ts', 'before', '```', 'middle', '   ', 'after', '~~~', '', 'outro'].join('\n')
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = '~~~ts\nbefore'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    for (const line of ['\n```', '\nmiddle', '\n   ', '\nafter']) {
+      text += line
+      parser.update(text)
+      expect(calls).toHaveLength(parsesAfterFirstFrame)
+    }
+    // The matching closing fence hands the tail back to the grammar.
+    text += '\n~~~\n\noutro'
+    parser.update(text)
+    expect(calls).toHaveLength(parsesAfterFirstFrame + 1)
+    const live = render(<MarkdownText text="" streaming />)
+    for (let end = 1; end < doc.length + 1; end += 1) {
+      const prefix = doc.slice(0, Math.min(end, doc.length))
+      live.rerender(<MarkdownText text={prefix} streaming />)
+      const fresh = render(<MarkdownText text={prefix} streaming />)
+      expect(live.container.innerHTML).toBe(fresh.container.innerHTML)
+      fresh.unmount()
+    }
+    live.unmount()
+  })
+
+  it('judges fence-like body lines without handing the tail back to the grammar', () => {
+    // Every line here looks like a closing fence at some prefix and is literal
+    // text in the end: four spaces of indent, a tab after a marker, and a marker
+    // resumed after trailing space.
+    const doc = ['```ts', 'line one', '    four spaces', '\tx', '`\t', '`x', '`` `', 'tail', '```', '', 'outro'].join('\n')
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = '```ts\nline one'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    for (const piece of ['\n    four', ' spaces', '\n\tx', '\n`\t', '\n`x', '\n`` `', '\ntail']) {
+      text += piece
+      parser.update(text)
+    }
+    // None of the fence-like lines closed the block, so the body extended in place.
+    expect(calls).toHaveLength(parsesAfterFirstFrame)
+    const live = render(<MarkdownText text="" streaming />)
+    for (let end = 1; end < doc.length + 1; end += 1) {
+      const prefix = doc.slice(0, Math.min(end, doc.length))
+      live.rerender(<MarkdownText text={prefix} streaming />)
+      const fresh = render(<MarkdownText text={prefix} streaming />)
+      expect(live.container.innerHTML).toBe(fresh.container.innerHTML)
+      fresh.unmount()
+    }
+    live.unmount()
+  })
+
+  it('extends a CRLF body in place and trims one line ending, like the grammar', () => {
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = '```js\r\nfoo'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    // The carriage return and its line feed arrive in separate chunks, so the
+    // extension has to carry the split ending across frames.
+    for (const piece of ['\r', '\n', 'bar', '\r']) {
+      text += piece
+      const grown = parser.update(text)
+      expect(calls).toHaveLength(parsesAfterFirstFrame)
+      const last = grown.tail[grown.tail.length - 1]
+      // The grammar's own value for this prefix is the ground truth.
+      const parsed = parseGfm(text).children[0]
+      expect(last?.node.type === 'code' && last.node.value)
+        .toBe(parsed?.type === 'code' ? parsed.value : undefined)
+    }
+    // The closing fence line ends with CRLF, so the next frame parses the tail.
+    text += '\n```\r\n\r\nafter'
+    parser.update(text)
+    expect(calls).toHaveLength(parsesAfterFirstFrame + 1)
+    expect(parser.update(text).tail.map(block => block.node.type)).toEqual(['code', 'paragraph'])
+  })
+
+  it('leaves an indented opening fence on the parsed path', () => {
+    // CommonMark strips the opening fence's indent from every body line, which an
+    // append-only value cannot reproduce, so the parser declines the extension.
+    const calls: string[] = []
+    const parser = new IncrementalMarkdownParser(recording(calls))
+    let text = '  ```js\n  foo'
+    parser.update(text)
+    const parsesAfterFirstFrame = calls.length
+    text += '\n  bar'
+    const grown = parser.update(text)
+    expect(calls.length).toBeGreaterThan(parsesAfterFirstFrame)
+    const last = grown.tail[grown.tail.length - 1]
+    expect(last?.node.type === 'code' && last.node.value).toBe('foo\nbar')
+  })
+
+  it('keeps re-parsing when the tail is not an open fence', () => {
+    // Indented code has no fence line to extend, and a fence with no body line
+    // yet has nothing to append to: both stay on the parsed path.
+    const indented: string[] = []
+    const indentedParser = new IncrementalMarkdownParser(recording(indented))
+    indentedParser.update('    indented line')
+    indentedParser.update('    indented line\n    second')
+    expect(indented.length).toBe(2)
+
+    const bare: string[] = []
+    const bareParser = new IncrementalMarkdownParser(recording(bare))
+    bareParser.update('```ts')
+    bareParser.update('```ts')
+    expect(bare.length).toBe(1)
+    bareParser.update('```ts\nfirst line')
+    expect(bare.length).toBe(2)
+  })
+
   it('keeps every previously frozen key as a stable prefix across the stream', () => {
     const parser = new IncrementalMarkdownParser(parseGfm)
     let previous: readonly number[] = []
@@ -220,6 +398,51 @@ describe('freeze dynamics around frontier-sensitive constructs', () => {
     }
     expect(previous.length).toBeGreaterThan(4)
   })
+})
+
+describe('open-fence extension parity', () => {
+  // Every construct whose body, indent, line ending, or closing line the
+  // in-place extension has to judge exactly like the grammar. A streamed prefix
+  // must yield the blocks a full parse of that same prefix yields.
+  const CORPUS: Record<string, string> = {
+    'info string starting with the other marker': '~~~`js`\nconst a = 1\n~~~\n\nafter paragraph\n',
+    'backtick opener with a tilde info string': '```~x\ncode\n```\n\nafter\n',
+    'CRLF fence': '```js\r\nfoo\r\n```\r\n\r\nafter\r\n',
+    'CRLF body left open': '```js\r\nfoo\r\nbar',
+    'carriage-return-only line endings': '```js\rfoo\rbar',
+    'opening fence indented two spaces': '  ```js\n  foo\n    bar\n  ```\n\nafter\n',
+    'closing fence longer than the opener': '````\na\n```\nb\n`````\n\nafter\n',
+    'other marker inside the body': '```\n~~~\nx\n```\nafter\n',
+    'closing line with trailing whitespace': '```\nx\n```  \t\nafter\n',
+    'fence-like line carrying an info string': '```\nx\n``` nope\nstill\n```\nafter\n',
+    'closing line indented four spaces': '```\nx\n    ```\nstill\n```\nafter\n',
+    'closing line indented with a tab': '```\nx\n\t```\nstill\n```\nafter\n',
+    'blank lines only': '```\n\n\nx\n\n',
+    'fence inside a list item': '- item\n  ```\n  code\n  ```\n- next\n',
+    'fence inside a blockquote': '> ```\n> code\n> ```\n\nafter\n',
+    'display-math block': '$$\nx^2\n$$\n\nafter\n',
+    'fence after a paragraph': 'para\n\n```py\nprint(1)\n# x\n```\n\ntext\n',
+  }
+  const CHUNKINGS: Record<string, (doc: string) => string[]> = {
+    // Code-unit chunks, so a stream can split a surrogate pair mid-character.
+    'one character': doc => doc.split(''),
+    'three characters': doc => doc.match(/[\s\S]{1,3}/g) ?? [],
+    'one line': doc => doc.split(/(?<=\n)/),
+  }
+  for (const [name, doc] of Object.entries(CORPUS)) {
+    for (const [chunking, chunk] of Object.entries(CHUNKINGS)) {
+      it(`${name}, streamed in ${chunking} chunks, matches a full parse at every prefix`, () => {
+        const parser = new IncrementalMarkdownParser(parseGfm)
+        let text = ''
+        for (const piece of chunk(doc)) {
+          text += piece
+          const blocks = parser.update(text)
+          expect(withoutPositions([...blocks.frozen, ...blocks.tail].map(block => block.node)))
+            .toEqual(withoutPositions(parseGfm(text).children))
+        }
+      })
+    }
+  }
 })
 
 describe('multibyte content', () => {

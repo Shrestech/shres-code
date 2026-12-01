@@ -10,8 +10,10 @@
 // primitive (TerminalBlock, DiffBlock, ReadBlock, SearchBlock, WebBlock) for a
 // call that declared that render intent — lives in a max-height scroll
 // container so a long payload scrolls internally instead of taking over the
-// message flow. Every card kind starts collapsed, so a run of tool calls stays
-// scannable; the details panel is the single-call full-height reading surface.
+// message flow, and each card body is windowed at its own cap so opening a row
+// never renders a whole log. Every card kind starts collapsed, so a run of tool
+// calls stays scannable; the details panel is the single-call full-height
+// reading surface.
 // Expand state is supplied by the owning Tool registration; direct standalone
 // uses retain component-local state. File-tool summaries are path
 // links that open through the host (stopPropagation keeps the two gestures
@@ -28,7 +30,7 @@ import type { TranslateNS } from '@shres-code/shres-code-client-ui-slots'
 import { CHAT_DIFF_MAX_LINES, type DiffCardModel } from '../models/diff-card-model.ts'
 import { CHAT_READ_MAX_LINES, type ReadCardModel } from '../models/read-card-model.ts'
 import { CHAT_SEARCH_MAX_LINES, type SearchCardModel } from '../models/search-card-model.ts'
-import { terminalBlockLabels, type TerminalCardModel } from '../models/terminal-card-model.ts'
+import { CHAT_TERMINAL_BODY_MAX_LINES, terminalBlockLabels, type TerminalCardModel } from '../models/terminal-card-model.ts'
 import type { ToolRowState, ToolRowVariant } from '../models/tool-call-model.ts'
 import css from './ToolRow.module.css'
 
@@ -248,7 +250,7 @@ export function ToolRow({
             ? (
               <TerminalBlock
                 {...terminalBody.card}
-                maxLines={Infinity}
+                maxLines={CHAT_TERMINAL_BODY_MAX_LINES}
                 labels={terminalBlockLabels(t)}
                 className={css.terminalBody}
               />

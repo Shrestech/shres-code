@@ -8,7 +8,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { CodeBlock } from '../src/markdown/CodeBlock.tsx'
-import { highlightToHtml } from '../src/markdown/highlight.ts'
+import { cachedHighlightToHtml, highlightToHtml } from '../src/markdown/highlight.ts'
+import { awaitHighlighted } from './highlight-ready.ts'
 
 afterEach(cleanup)
 
@@ -41,27 +42,100 @@ describe('highlightToHtml', () => {
     'xml', 'lua',
   ]
 
-  it('lazily loads every read-card grammar: plain first, highlighted after load', async () => {
+  it('remembers a finished pass for the same source and language', () => {
+    const html = highlightToHtml('const remembered = 1', 'ts')
+    expect(cachedHighlightToHtml('const remembered = 1', 'ts')).toBe(html)
+    // A different source or hint is a miss, and an unknown language never caches.
+    expect(cachedHighlightToHtml('const remembered = 2', 'ts')).toBeUndefined()
+    expect(cachedHighlightToHtml('const remembered = 1', 'bash')).toBeUndefined()
+    expect(highlightToHtml('memo miss', 'cobol')).toBeUndefined()
+    expect(cachedHighlightToHtml('memo miss', 'cobol')).toBeUndefined()
+  })
+
+  it('keeps the memo bounded, dropping the oldest pass first', () => {
+    // 40 distinct fences force eviction past the 32-entry bound.
+    for (let index = 0; index < 40; index++) highlightToHtml(`const bound = ${index}`, 'ts')
+    expect(cachedHighlightToHtml('const bound = 39', 'ts')).toBeDefined()
+    expect(cachedHighlightToHtml('const bound = 0', 'ts')).toBeUndefined()
+  })
+
+  // Importing 22 grammar modules takes longer than the default test budget under
+  // coverage instrumentation, so this case owns its timeout instead of racing it.
+  it('lazily loads every read-card grammar: plain first, highlighted after load', { timeout: 60_000 }, async () => {
     // First touch returns the plain fallback (undefined) and starts the import.
     for (const alias of LAZY_ALIASES) expect(highlightToHtml('x', alias)).toBeUndefined()
     // Once every grammar has registered, the same call highlights.
     await vi.waitFor(() => {
       for (const alias of LAZY_ALIASES) expect(highlightToHtml('x', alias)).toContain('shiki')
-    }, { timeout: 5_000 })
+    }, { timeout: 45_000 })
   })
 })
 
 describe('CodeBlock', () => {
-  it('renders the highlighted tree for TypeScript', () => {
+  it('renders the highlighted tree for TypeScript', async () => {
     const view = render(<CodeBlock code={'const a = 1\n'} lang="ts" />)
+    await awaitHighlighted(view.container)
     const pre = view.container.querySelector('pre.shiki')
     expect(pre).not.toBeNull()
     expect(pre!.textContent).toBe('const a = 1')
     expect(pre!.querySelectorAll('span[style]').length).toBeGreaterThan(1)
   })
 
-  it('renders the plain arm for an unknown language with the text verbatim', () => {
+  it('renders plain first and marks the block while its highlight is queued', async () => {
+    const view = render(<CodeBlock code={'const queuedFirst = 1\n'} lang="ts" />)
+    // The settling commit stays plain: the highlight lands in an idle slice.
+    expect(view.container.querySelector('pre.shiki')).toBeNull()
+    expect(view.container.querySelector('pre code')?.textContent).toBe('const queuedFirst = 1')
+    expect(view.container.querySelector('[data-highlight-pending]')).not.toBeNull()
+    await awaitHighlighted(view.container)
+    expect(view.container.querySelector('pre.shiki')).not.toBeNull()
+    expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
+  })
+
+  it('leaves source above the highlight cap plain and never queues it', async () => {
+    // Past the 40,000-character cap: shiki's markup for a fence this size is the
+    // long task the cap exists to avoid.
+    const long = Array.from({ length: 4_000 }, (_, index) => 'const capped' + String(index) + ' = ' + String(index)).join('\n')
+    expect(long.length).toBeGreaterThan(40_000)
+    const view = render(<CodeBlock code={long} lang="ts" />)
+    expect(view.container.querySelector('[data-highlight-pending]')).toBeNull()
+    expect(view.container.querySelector('pre.shiki')).toBeNull()
+    expect(view.container.querySelector('pre code')?.textContent).toBe(long)
+  })
+
+  it('upgrades in a requestIdleCallback slice when the runtime provides one, and cancels on unmount', () => {
+    const callbacks: (() => void)[] = []
+    const cancelled: number[] = []
+    const request = vi.fn((callback: () => void) => {
+      callbacks.push(callback)
+      return callbacks.length
+    })
+    Object.defineProperty(globalThis, 'requestIdleCallback', { configurable: true, value: request })
+    Object.defineProperty(globalThis, 'cancelIdleCallback', {
+      configurable: true,
+      value: (handle: number) => { cancelled.push(handle) },
+    })
+    try {
+      const view = render(<CodeBlock code={'const idleSlice = 1\n'} lang="ts" />)
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(view.container.querySelector('pre.shiki')).toBeNull()
+      // An unmounting block drops its queued slice instead of highlighting
+      // off-screen, and a slice the runtime runs anyway cannot set state after
+      // the unmount.
+      view.unmount()
+      expect(cancelled).toEqual([1])
+      expect(() => { callbacks[0]?.() }).not.toThrow()
+    } finally {
+      Reflect.deleteProperty(globalThis, 'requestIdleCallback')
+      Reflect.deleteProperty(globalThis, 'cancelIdleCallback')
+    }
+  })
+
+  it('renders the plain arm for an unknown language with the text verbatim', async () => {
     const view = render(<CodeBlock code={'IDENTIFICATION DIVISION.'} lang="cobol" />)
+    // No grammar means no highlight in any later pass: the queued marker clears
+    // and the block keeps its plain arm.
+    await awaitHighlighted(view.container)
     expect(view.container.querySelector('pre.shiki')).toBeNull()
     expect(view.getByText('IDENTIFICATION DIVISION.')).toBeTruthy()
   })
@@ -124,6 +198,18 @@ describe('CodeBlock', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     expect(exec).toHaveBeenCalledWith('copy')
     expect(await screen.findByRole('button', { name: 'Copied' })).toBeTruthy()
+  })
+
+  it('renders a remembered fence highlighted in the remount commit', async () => {
+    const first = render(<CodeBlock code={'const remount = 1\n'} lang="ts" />)
+    await awaitHighlighted(first.container)
+    expect(first.container.querySelector('pre.shiki')).not.toBeNull()
+    first.unmount()
+    // The highlighter's memo serves the remount synchronously: no plain frame and
+    // no queued pass.
+    const second = render(<CodeBlock code={'const remount = 1\n'} lang="ts" />)
+    expect(second.container.querySelector('pre.shiki')).not.toBeNull()
+    expect(second.container.querySelector('[data-highlight-pending]')).toBeNull()
   })
 
   it('does not claim success when execCommand throws or is absent', async () => {

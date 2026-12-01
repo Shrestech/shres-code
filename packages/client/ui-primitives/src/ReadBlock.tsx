@@ -4,14 +4,15 @@
 // file's OWN line number in a gutter, so a windowed read past an offset keeps
 // its file numbering rather than re-counting from 1. Highlighting reuses the
 // CodeBlock shiki path (highlight.ts) at the per-line granularity a gutter
-// needs; an unknown or absent language renders plain monospace. Long content is
-// height-capped with the same head/tail arithmetic TerminalBlock uses, so the
-// two cards collapse a long body at the same place. Colors resolve through
-// --shiki-*/--dsw-* tokens.
+// needs, and tokenizes only the rows the card draws; an unknown or absent
+// language renders plain monospace. Long content is height-capped with the same
+// head/tail arithmetic TerminalBlock uses, so the two cards collapse a long body
+// at the same place. Colors resolve through --shiki-*/--dsw-* tokens.
 
 import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
 import clsx from 'clsx'
 import { writeClipboard } from './clipboard.ts'
+import { headTailCap } from './head-tail-cap.ts'
 import {
   grammarLoadCount,
   highlightLines,
@@ -75,21 +76,33 @@ export function ReadBlock({
   maxLines = DEFAULT_READ_MAX_LINES,
   className,
 }: ReadBlockProps) {
-  // The raw text the copy control writes and the highlighter tokenizes: the
-  // window's lines joined by newlines, without the file numbers or any chrome.
-  // Highlighting the whole window in one call (not line by line) keeps grammar
-  // context across lines — a multi-line string or comment stays one construct.
+  // The raw text the copy control writes: the window's lines joined by
+  // newlines, without the file numbers or any chrome. Copying is a string join,
+  // so it always covers the whole window, not just the rows on screen.
   const raw = useMemo(() => lines.map(line => line.text).join('\n'), [lines])
+  const [expanded, setExpanded] = useState(false)
+  const [copied, setCopied] = useState(false)
+  // Same split arithmetic as TerminalBlock's height cap, so a long read and a
+  // long command output slice their head and tail at the same place.
+  const { hidden, capped, headLines, tailLines } = headTailCap(lines.length, maxLines, expanded)
+  const head = capped ? lines.slice(0, headLines) : lines
+  const tail = capped ? lines.slice(lines.length - tailLines) : []
+  // Only the rows this card draws are tokenized. A read window carries up to the
+  // read tool's own limit (2,000 lines by default) behind an eight- or
+  // sixteen-line view, and tokenizing the hidden middle was work no user could
+  // see. Joining head and tail into one source keeps grammar context across the
+  // rows that ARE drawn; a construct left open across the hidden middle (a
+  // multi-line comment or string) therefore colors the tail as if the middle
+  // were absent.
+  const highlightSource = (capped ? [...head, ...tail] : lines).map(line => line.text).join('\n')
   // Re-render when a lazy grammar finishes loading, so a read card that showed
   // plain text while its language's grammar imported picks up highlighting. The
   // snapshot value is opaque; only its change across renders drives the memo.
   const loaded = useSyncExternalStore(subscribeGrammarLoaded, grammarLoadCount, grammarLoadCount)
-  // Per-line highlighted runs aligned 1:1 with `lines`; undefined for an
+  // Per-line highlighted runs aligned 1:1 with the drawn rows; undefined for an
   // unknown/absent (or not-yet-loaded) language, when every line renders as
   // bare text.
-  const highlighted = useMemo(() => highlightLines(raw, lang), [raw, lang, loaded])
-  const [expanded, setExpanded] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const highlighted = useMemo(() => highlightLines(highlightSource, lang), [highlightSource, lang, loaded])
 
   const onCopy = useCallback(() => {
     if (copied) return
@@ -104,12 +117,6 @@ export function ReadBlock({
 
   const onToggle = useCallback(() => { setExpanded(value => !value) }, [])
 
-  const hidden = lines.length - maxLines
-  const capped = hidden > 0 && !expanded
-  // Same split arithmetic as TerminalBlock's height cap, so a long read and a
-  // long command output slice their head and tail at the same place.
-  const headLines = Math.ceil(maxLines / 2)
-  const tailLines = maxLines - headLines
   // A read is a window when its returned lines are fewer than the file's total;
   // the note states that so a reader is not misled that the file ends here.
   const windowed = lines.length < totalLines
@@ -127,10 +134,11 @@ export function ReadBlock({
       </div>
     ))
 
-  // Pair each line with its aligned run array up front, so head/tail slicing
-  // keeps the two in step without re-indexing.
-  const paired = lines.map((line, index): readonly [ReadBlockLine, readonly HighlightSpan[] | undefined] =>
-    [line, highlighted?.[index]])
+  // Pair each drawn row with its aligned run array up front, so the head/tail
+  // split below keeps the two in step without re-indexing.
+  const paired = (capped ? [...head, ...tail] : lines).map(
+    (line, index): readonly [ReadBlockLine, readonly HighlightSpan[] | undefined] => [line, highlighted?.[index]],
+  )
 
   return (
     <div className={clsx(css.block, className)} data-read="">
@@ -153,7 +161,7 @@ export function ReadBlock({
         </div>
       </div>
       <div className={css.body}>
-        {rows(capped ? paired.slice(0, headLines) : paired)}
+        {capped ? rows(paired.slice(0, headLines)) : rows(paired)}
         {hidden > 0 && (
           <button
             type="button"
@@ -165,7 +173,7 @@ export function ReadBlock({
             {expanded ? 'Show less' : `… remaining ${hidden} lines`}
           </button>
         )}
-        {capped && rows(paired.slice(paired.length - tailLines))}
+        {capped && rows(paired.slice(headLines))}
       </div>
     </div>
   )

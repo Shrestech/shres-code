@@ -17,7 +17,7 @@ import type { ToolCallView, ToolResultView } from '@shres-code/shres-code-api-re
 import type { SelectionTarget } from '@shres-code/shres-code-client-ui-conversation/client'
 import { makeTranslate } from '@shres-code/shres-code-client-test-runtime'
 import { en as commonEn } from '@shres-code/shres-code-client-locale/src/locales/en.ts'
-import { terminalCardModel, terminalFailed } from '../src/client/tool/models/terminal-card-model.ts'
+import { CHAT_TERMINAL_BODY_MAX_LINES, terminalCardModel, terminalFailed } from '../src/client/tool/models/terminal-card-model.ts'
 import { createChatStore } from '@shres-code/shres-code-client-ui-conversation/src/client/stores.ts'
 import { GenericToolCard, type GenericToolCardProps } from '../src/client/tool/toolviews/GenericToolCard.tsx'
 import { DetailsPanel } from '@shres-code/shres-code-client-ui-conversation/src/client/skeleton/DetailsPanel.tsx'
@@ -263,7 +263,7 @@ describe('chat row terminal body', () => {
     expect(view.queryByText(/"command"/)).toBeNull()
   })
 
-  it('a long output renders in full — the scroll container replaces the middle collapse', () => {
+  it('an output within the body window renders in full', () => {
     const lines = Array.from({ length: 20 }, (_, i) => `line-${i}`)
     const view = render(<GenericToolCard {...ownerProps(settled({
       resultView: resultTerminal({ output: `${lines.join('\n')}\n` }),
@@ -272,6 +272,27 @@ describe('chat row terminal body', () => {
     expect(view.getByText('line-5')).toBeTruthy()
     expect(view.getByText('line-19')).toBeTruthy()
     expect(view.queryByText(/remaining/)).toBeNull()
+  })
+
+  it('an output past the body window draws its head and tail, the rest behind the card expand', () => {
+    const total = CHAT_TERMINAL_BODY_MAX_LINES + 50
+    const lines = Array.from({ length: total }, (_, i) => `line-${i}`)
+    const view = render(<GenericToolCard {...ownerProps(settled({
+      resultView: resultTerminal({ output: `${lines.join('\n')}\n` }),
+    }))} />)
+    toggleRow(view)
+    // A window, not the whole log: opening a row must not build every row of a
+    // command that printed a hundred thousand lines.
+    expect(view.getByText('line-0')).toBeTruthy()
+    expect(view.getByText(`line-${total - 1}`)).toBeTruthy()
+    // Row count is the window, not the output.
+    expect(view.container.querySelectorAll('[data-terminal] [class^="_line_"]')).toHaveLength(CHAT_TERMINAL_BODY_MAX_LINES)
+    // A row from the hidden middle (past the head slice, before the tail slice).
+    const middle = `line-${CHAT_TERMINAL_BODY_MAX_LINES / 2 + 10}`
+    expect(view.queryByText(middle, RAW)).toBeNull()
+    // The card's own control still reaches the hidden middle.
+    fireEvent.click(view.getByText(`… ${total - CHAT_TERMINAL_BODY_MAX_LINES} more lines`))
+    expect(view.getByText(middle, RAW)).toBeTruthy()
   })
 
   it('renders a multi-line command as one prompt row per line', () => {

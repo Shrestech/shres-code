@@ -23,8 +23,8 @@ import { relativizeToCwd, type ToolCallBlock } from './tool-call-model.ts'
  * scannable across many calls, while the details panel is the single-call
  * reading surface. A design constant of this UI's row geometry, not a
  * deployment choice, so it is fixed here rather than a plugin Config field. The
- * same split [`CHAT_TERMINAL_MAX_LINES`](./terminal-card-model.ts) draws for
- * terminal output.
+ * same head/tail split [`CHAT_TERMINAL_BODY_MAX_LINES`](./terminal-card-model.ts)
+ * bounds for a terminal body.
  */
 export const CHAT_READ_MAX_LINES = 8
 

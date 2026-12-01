@@ -14,7 +14,7 @@ The package also fills `conversation.details.tool` with `ToolDetails`. The row a
 
 Generic rows classify known Tool names into search, read, shell, write, edit, code, or generic variants. Running, successful, failed, and interrupted lifecycle states come only from the frozen call/result slice. File paths resolve against the session `cwd` only when the user invokes the Host open-file callback; presentation code does not read Session services.
 
-Tool rows keep expanded calls keyed by `callId` in one session-scoped viewing store, including nested calls. Virtualized transcript rows may unmount while the user is reading elsewhere, but remounting the same call restores its disclosure; collapsing it removes the id from that session's store.
+Each expanded card body is windowed at its own cap — the terminal body at 200 output lines, and the diff, read, and search bodies at 8 — so opening a row never renders a whole log, and the card's own expand control reveals the rest. Tool rows keep expanded calls keyed by `callId` in one session-scoped viewing store, including nested calls. Virtualized transcript rows may unmount while the user is reading elsewhere, but remounting the same call restores its disclosure; collapsing it removes the id from that session's store.
 
 ## Atomic Tool views
 

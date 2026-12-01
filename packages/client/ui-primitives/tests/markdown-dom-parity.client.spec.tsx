@@ -16,10 +16,14 @@
 //   npx vitest run packages/client/ui-primitives/tests/markdown-dom-parity.spec.tsx
 //   diff -r <recorded fixtures> <this branch's fixtures>   # byte-identical
 import { cleanup, render } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { MarkdownText } from '@shres-code/shres-code-client-ui-primitives'
+import { awaitHighlighted } from './highlight-ready.ts'
+import { awaitKatexEngine } from './katex-ready.tsx'
 
 afterEach(cleanup)
+// The math corpus entries pin KaTeX markup, so the on-demand engine loads first.
+beforeAll(awaitKatexEngine)
 
 /**
  * Serialize rendered DOM deterministically: adjacent text nodes coalesced
@@ -62,9 +66,13 @@ function serializeChildren(element: Element, indent: string, inPre: boolean): st
   return out
 }
 
-/** Render one markdown source through MarkdownText and serialize the DOM. */
-function renderCase(text: string, streaming: boolean): string {
+/**
+ * Render one markdown source through MarkdownText, wait for every fence's
+ * scheduled highlight, and serialize the DOM.
+ */
+async function renderCase(text: string, streaming: boolean): Promise<string> {
   const { container, unmount } = render(<MarkdownText text={text} streaming={streaming} />)
+  await awaitHighlighted(container)
   const out = [...container.childNodes].map(child => serialize(child, '', false)).join('')
   unmount()
   return out
@@ -256,10 +264,10 @@ const CORPUS: Record<string, string> = {
 describe('MarkdownText DOM parity fixtures', () => {
   for (const [name, text] of Object.entries(CORPUS)) {
     it(`settled: ${name}`, async () => {
-      await expect(renderCase(text, false)).toMatchFileSnapshot(`./fixtures/markdown-dom/${name}.settled.txt`)
+      await expect(await renderCase(text, false)).toMatchFileSnapshot(`./fixtures/markdown-dom/${name}.settled.txt`)
     })
     it(`streaming: ${name}`, async () => {
-      await expect(renderCase(text, true)).toMatchFileSnapshot(`./fixtures/markdown-dom/${name}.streaming.txt`)
+      await expect(await renderCase(text, true)).toMatchFileSnapshot(`./fixtures/markdown-dom/${name}.streaming.txt`)
     })
   }
 })

@@ -170,6 +170,20 @@ describe('ReadBlock height cap', () => {
     expect(gutters(view.container)).toEqual(['1', '2', '9', '10'])
   })
 
+  it('draws and highlights only the rows it shows, never the hidden middle', () => {
+    const source = lines(10).map(line => ({ ...line, text: 'const a = ' + String(line.number) }))
+    const view = render(<ReadBlock label="a.ts" lang="ts" lines={source} totalLines={10} maxLines={4} />)
+    expect(gutters(view.container)).toEqual(['1', '2', '9', '10'])
+    // Every drawn row carries its token runs...
+    for (const content of view.container.querySelectorAll('[class^="_content_"]')) {
+      expect(content.querySelectorAll('span[style]').length).toBeGreaterThan(1)
+    }
+    // ...and the collapsed middle is not in the DOM, so it is never tokenized.
+    expect(rowTexts(view.container)).toEqual(['1const a = 1', '2const a = 2', '9const a = 9', '10const a = 10'])
+    fireEvent.click(view.getByRole('button', { name: 'Show remaining 6 lines' }))
+    expect(rowTexts(view.container)).toHaveLength(10)
+  })
+
   it('renders the head slice alone when the cap leaves no tail', () => {
     const view = render(<ReadBlock label="a" lines={lines(5)} totalLines={5} maxLines={1} />)
     expect(gutters(view.container)).toEqual(['1'])

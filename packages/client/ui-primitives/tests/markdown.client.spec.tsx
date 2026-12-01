@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { JsonBlock, MarkdownText, MessageText } from '@shres-code/shres-code-client-ui-primitives'
 import { cjkFriendlyStrong } from '../src/markdown/cjkFriendlyStrong.ts'
 import { mathCompatibility } from '../src/markdown/mathCompatibility.ts'
+import { awaitHighlighted } from './highlight-ready.ts'
+import { awaitKatexEngine } from './katex-ready.tsx'
 
 afterEach(cleanup)
+// Settled math typesets synchronously once the on-demand KaTeX engine is cached.
+beforeAll(awaitKatexEngine)
 
 describe('MessageText', () => {
   it('renders the text verbatim', () => {
@@ -16,7 +20,7 @@ describe('MessageText', () => {
 })
 
 describe('MarkdownText', () => {
-  it('renders CommonMark and GFM elements as semantic DOM', () => {
+  it('renders CommonMark and GFM elements as semantic DOM', async () => {
     const markdown = [
       '# Heading',
       '',
@@ -60,6 +64,7 @@ describe('MarkdownText', () => {
     expect(container.querySelector('hr')).not.toBeNull()
     expect(container.querySelector('pre code')?.textContent).toContain('const answer = 42')
     // The ts fence routed through the shared CodeBlock: shiki token spans + banner.
+    await awaitHighlighted(container)
     expect(container.querySelector('pre.shiki')).not.toBeNull()
     expect(screen.getByText('ts')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy()
@@ -223,13 +228,14 @@ describe('MarkdownText', () => {
     expect(plain.container.querySelector('pre code')?.textContent).toContain('no language here')
   })
 
-  it('streaming renders fences plain; the finalize swap highlights them', () => {
+  it('streaming renders fences plain; the finalize swap highlights them', async () => {
     const fence = '```ts\nconst answer = 42\n```'
     const live = render(<MarkdownText text={fence} streaming />)
     expect(live.container.querySelector('pre.shiki')).toBeNull()
     expect(live.container.querySelector('pre code')?.textContent).toContain('const answer = 42')
     live.unmount()
     const done = render(<MarkdownText text={fence} />)
+    await awaitHighlighted(done.container)
     expect(done.container.querySelector('pre.shiki')).not.toBeNull()
   })
 
