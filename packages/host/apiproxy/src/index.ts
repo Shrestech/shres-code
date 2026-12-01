@@ -35,6 +35,7 @@ export { AbstractApiClient, InProcessApiClient } from './fetch/client.ts'
 export type { IApiClient } from './fetch/client.ts'
 export { createApiProxy } from './api-proxy.ts'
 export type { ApiProxyDefaults } from './api-proxy.ts'
+export { serverRequestBytes, serverRequestLine } from './server-request.ts'
 
 declare module '@shres-code/cordis' {
   interface Context {

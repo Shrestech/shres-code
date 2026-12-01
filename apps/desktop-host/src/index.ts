@@ -40,8 +40,8 @@ import {
 import { provideCmdline } from '@shres-code/shres-code-cmdline'
 import { SHRES_LAUNCH_ENVIRONMENT_KEY } from '@shres-code/shres-code-launch-environment'
 import { injectBootManifest } from '@shres-code/shres-code-client-modules'
-import { toFetchHandler } from '@shres-code/shres-code-host-apiproxy'
-import type { ApiProxy, HostFrame, MuxFrame, RpcRequest, ServerRequest } from '@shres-code/shres-code-host-apiproxy/api'
+import { serverRequestLine, toFetchHandler } from '@shres-code/shres-code-host-apiproxy'
+import type { ApiProxy } from '@shres-code/shres-code-host-apiproxy/api'
 import { RpcId } from '@shres-code/shres-code-host-apiproxy/api'
 import { HostConnectionService, HOST_EVENTS_PATH, MUX_EVENTS_PATH } from '@shres-code/shres-code-client-connection'
 // Side-effect type import: resolves `ctx.typertGateway`.
@@ -367,16 +367,6 @@ function concatBytes(parts: readonly Uint8Array[], total: number): Uint8Array {
   return merged
 }
 
-/** One server-request envelope for a downlinked event frame, matching the browser WebSocket carrier. */
-function serverRequest(frame: RpcRequest<MuxFrame | HostFrame>): ServerRequest {
-  return {
-    type: 'server-request',
-    rpcId: frame.rpcId,
-    method: frame.payload.type,
-    payload: frame.payload,
-  }
-}
-
 /**
  * Stream one event downlink as ndjson: one server-request envelope per line,
  * several lines per chunk. Production waits while this stream's queue is full.
@@ -434,7 +424,9 @@ function downlinkResponse(api: ApiProxy, kind: 'mux' | 'host', signal: AbortSign
             : api.events.host({ rpcId: RpcId(randomUUID()), payload: {} }, abort.signal)
           for await (const frame of frames) {
             if (abort.signal.aborted) break
-            const line = encoder.encode(`${JSON.stringify(serverRequest(frame))}\n`)
+            // The frame's envelope text was produced once for its queue's byte
+            // accounting; the line break is all this carrier adds.
+            const line = encoder.encode(`${serverRequestLine(frame)}\n`)
             parts.push(line)
             pendingBytes += line.byteLength
             if (pendingBytes >= DOWNLINK_COALESCE_BYTES) {
