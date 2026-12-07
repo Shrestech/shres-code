@@ -57,7 +57,7 @@ New packages, each a Cordis plugin with validated Config and no deployment-speci
 | `apps/relay` | `shres-relay serve` bin and container image; serves the protocol endpoint and health probes only |
 | `apps/relay-console` | The authenticated account console: devices, revoke, bandwidth, terms |
 | `apps/mobile` | The native shell: crypto, carrier, scheme handler, and pairing screens, signed; it bundles no interface |
-| `host/relay-link` | `ctx.relayLink`: `off` (inert default), `remote` connector, pairing ledger, device registry, audit log |
+| `host/relay-link` | `ctx.relayLink`: `off` (inert default), `remote` connector, pairing ledger, device registry |
 | `client/relay-bootstrap` | The web track's bootstrap page and fetch-shim service worker, built as static files; no application code |
 | `client/relay-transport` | The sealed carrier mounted in the client page: `fetch`, downlinks, pairing screens |
 | `client/ui-remote-access` | Desktop Settings page: enable, QR, devices, scope and grants, session sharing, revoke, audit view, enforcement facts |
